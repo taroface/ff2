@@ -86,7 +86,7 @@ function fmtTarget(npc, cls='') {
     return `${PLAYER_EMOJI} <b class="${cls}">you</b>`;
   }
   const extra = npc.bound && npc.boundItem ? ` ${npc.boundItem.emoji}` : '';
-  return `${npc.emoji}${extra} the <b>${npc.name}</b>`;
+  return `${npc.emoji}${extra} <b>${npc.name}</b>`;
 }
 
 /* Stores “extra” bullets caused directly by the player this turn */
@@ -201,6 +201,9 @@ const NPC_TABLE = [
   { name: "nation", emoji: "🏰", carries: ["myth"] }
 ];
 
+// Objects you allow multiple copies of (e.g., bodies)
+const ALLOW_DUPLICATE_OBJECTS = new Set(['body']);
+
 // --------- Table of Arms/Objects (superset, deduped) -----------
 const OBJECTS_TABLE = [
   { name: "body", emoji: "💀", heft: "", type: "projectile" },
@@ -262,7 +265,6 @@ const OBJECTS_TABLE = [
   { name: "handcuffs", emoji: "🔗", heft: "", type: "bind" },
   { name: "shield", emoji: "🛡️", heft: "", type: "" },
   { name: "baton", emoji: "🦯", heft: "", type: "" },
-  { name: "speech (dupe)", emoji: "💬", heft: "light", type: "projectile" },
   { name: "verdict", emoji: "🔨", heft: "massive", type: "" },
   { name: "pen", emoji: "🖊️", heft: "light", type: "" },
   { name: "zip tie", emoji: "🪤", heft: "", type: "bind" },
@@ -336,6 +338,109 @@ const OBJECTS_TABLE = [
   { name: "ray gun", emoji: "🔫", heft: "", type: "projectile" },
   { name: "map", emoji: "🗺️", heft: "", type: "" }
 ];
+
+// === Bound-NPC token helpers ============================================
+function createBoundToken(npc, holder){
+  const YOU = (typeof PLAYER_ID !== 'undefined' ? PLAYER_ID : 'you');
+
+  // 🚫 Never create a bound token for the player
+  if (!npc || npc.name === YOU || npc.name.toLowerCase() === 'you') {
+    return null;
+  }
+
+  // normal bound-NPC token
+  const emoji = npc.boundItem ? `${npc.emoji} ${npc.boundItem.emoji}` : npc.emoji;
+  const token = {
+    name: npc.name,
+    emoji,
+    inWorld: false,
+    heldBy: holder,        // 'you' or an NPC name
+    type: 'projectile',
+    isBoundNPC: true
+  };
+  world.objects.push(token);
+
+  // put a string stub in holder's inventory so TAKE/STEAL sees it
+  if (holder === 'you') {
+    if (!world.player.inventory.includes(npc.name)) world.player.inventory.push(npc.name);
+  } else {
+    const h = world.npcs.find(n => n.name === holder);
+    if (h && !h.inventory.includes(npc.name)) h.inventory.push(npc.name);
+  }
+  return token;
+}
+function findBoundTokenByName(name){
+  const YOU = (typeof PLAYER_ID !== 'undefined' ? PLAYER_ID : 'you');
+  if (!name) return null;
+  const lc = String(name).toLowerCase();
+  if (lc === 'you' || name === YOU) return null;          // 🚫 never return a player token
+  return (world.objects || []).find(o => o.isBoundNPC && o.name.toLowerCase() === lc);
+}
+function transferBoundToken(name, newHolder){
+  const tok = findBoundTokenByName(name);
+  if (!tok) return null;
+  tok.inWorld = false;
+  tok.heldBy  = newHolder;
+  // update inventories
+  const prevHolder = newHolder === 'you'
+    ? world.npcs.find(n => n.inventory.includes(name))
+    : (world.player.inventory.includes(name) ? { name:'you', inventory:world.player.inventory } : null);
+  if (prevHolder && prevHolder.inventory) {
+    prevHolder.inventory = prevHolder.inventory.filter(n => n !== name);
+  }
+  if (newHolder === 'you') {
+    if (!world.player.inventory.includes(name)) world.player.inventory.push(name);
+  } else {
+    const h = world.npcs.find(n => n.name === newHolder);
+    if (h && !h.inventory.includes(name)) h.inventory.push(name);
+  }
+  return tok;
+}
+function dropBoundToken(name){
+  const tok = findBoundTokenByName(name);
+  if (!tok) return null;
+  tok.inWorld = true;
+  tok.heldBy  = null;
+  // remove from inventories
+  world.player.inventory = world.player.inventory.filter(n => n !== name);
+  for (const n of world.npcs) n.inventory = n.inventory.filter(x => x !== name);
+  return tok;
+}
+function removeBoundToken(name){
+  world.objects = world.objects.filter(o => !(o && o.isBoundNPC && o.name === name));
+  // clean any string stubs too
+  world.player.inventory = world.player.inventory.filter(n => n !== name);
+  for (const n of world.npcs) n.inventory = n.inventory.filter(x => x !== name);
+}
+// Is this bound NPC currently being held as a token by someone?
+function isBoundHeld(npc) {
+  if (!npc || !npc.bound) return false;
+
+  // Preferred: use your token helpers if present
+  if (typeof findBoundTokenByName === 'function') {
+    const tok = findBoundTokenByName(npc.name);
+    return !!(tok && tok.heldBy);   // held by 'you' or an NPC name
+  }
+
+  // Fallback: if you track tokens in world.boundTokens
+  if (Array.isArray(world.boundTokens)) {
+    const t = world.boundTokens.find(t => t.name === npc.name);
+    return !!(t && t.heldBy);
+  }
+
+  // If we can't tell, default to "not held" so they can squirm
+  return false;
+}
+
+// pretty-print an object or token
+function fmtObject(objOrName){
+  if (typeof objOrName === 'string'){
+    const def = OBJECTS_TABLE.find(o => o.name === objOrName);
+    return def ? `${def.emoji} <b>${def.name}</b>` : `<b>${objOrName}</b>`;
+  }
+  const e = objOrName.emoji || getObjectEmoji(objOrName.name);
+  return `${e} <b>${objOrName.name}</b>`;
+}
 
 const BULLET_ACTIONS = [
   { type: "spawn", group: null, is: false, verbs: ["appears", "shows up", "wanders by", "is here", "passes by"], withObj: null },
@@ -470,6 +575,65 @@ const MOOD_TEXT = {
   ]
 };
 
+/* ---- derived counts used by mood/prompt ---- */
+
+/* Count *real* player assets (ignore bound-person tokens / unknowns) */
+function getPlayerAssetCount() {
+  const inv = (world?.player?.inventory) || [];
+  let count = 0;
+  for (const name of inv) {
+    // skip bound-person tokens by name (there is no OBJECTS_TABLE def)
+    const def = OBJECTS_TABLE.find(o => o.name === name);
+    if (def) count++;
+  }
+  return count;
+}
+
+/* True if an object name in inventory is a usable projectile */
+function playerHas(type) {
+  const inv = (world?.player?.inventory) || [];
+  for (const name of inv) {
+    const def = OBJECTS_TABLE.find(o => o.name === name);
+    if (!def) continue;
+    if (type === 'projectile' && def.type === 'projectile') return true;
+    if (type === 'bind'       && def.type === 'bind')       return true;
+    if (type === 'melee'      && (!def.type || (def.type !== 'projectile' && def.type !== 'bind'))) return true;
+  }
+  return false;
+}
+
+/* Recompute *all* mood-facing world fields in one place */
+function resyncWorldMoodVars() {
+  if (!world) return;
+
+  const npcs    = Array.isArray(world.npcs) ? world.npcs : [];
+  const living  = npcs.filter(n => n.alive);
+  const toYou   = (rel) => living.filter(n => getRelation('you', n.name) === rel).length;
+
+  // Core counts
+  world.crowd        = living.length;
+  world.boundCount   = living.filter(n => n.bound).length;
+  world.hostiles     = toYou(RELATION.HOSTILE);
+  world.suspiciouses = toYou(RELATION.SUSPICIOUS);
+  world.friendlies   = toYou(RELATION.FRIENDLY);
+
+  // Inventory-derived flags
+  world.properties      = getPlayerAssetCount();
+  world.playerHasBind   = playerHas('bind');
+  world.playerHasProj   = playerHas('projectile');
+  world.playerHasMelee  = playerHas('melee');
+  world.playerHasItem   = world.properties > 0;
+
+  // Situation flags useful for moods/prompts
+  world.threatened = living.some(n => n.lastAggressor === 'you' || getRelation(n.name, 'you') === RELATION.HOSTILE);
+  world.beingSized = living.some(n => getRelation(n.name, 'you') === RELATION.SUSPICIOUS);
+
+  // Optional sanity: clamp/normalize any NaNs
+  ['crowd','boundCount','hostiles','suspiciouses','friendlies','properties'].forEach(k=>{
+    if (!Number.isFinite(world[k])) world[k] = 0;
+  });
+}
+
 // --- Utility: Pick random sequence from mood ---
 function pickMoodSequence(sequences) {
   // Choose one sequence, then one from each fragment group
@@ -572,6 +736,36 @@ const PLAYER_VERB_MAP = {
   use: ACTION.USE
 };
 
+/* ===== NPC vs Object guards ======================================= */
+const OBJECT_NAME_SET = new Set(OBJECTS_TABLE.map(o => o.name.toLowerCase()));
+
+function isObjectName(name){
+  return !!name && OBJECT_NAME_SET.has(String(name).toLowerCase());
+}
+
+/* Real NPCs have: alive===true, a string name, NOT an object name, and not a bound token */
+function isRealNpc(x){
+  return !!x
+    && x.isNpc === true                 // fast positive tag (see spawnNPC patch)
+    && x.alive === true
+    && typeof x.name === 'string'
+    && !isObjectName(x.name)
+    && !x.isBoundNPC;                   // defensively exclude any token-y thing
+}
+
+/* Scrub any stray object/tokens that drifted into world.npcs */
+function purgeNonNpcActors(){
+  if (!world || !Array.isArray(world.npcs)) return;
+  const before = world.npcs.length;
+
+  // nuke obvious non-NPCs
+  world.npcs = world.npcs.filter(isRealNpc);
+
+  if (before !== world.npcs.length){
+    console.warn('[sanitize] removed', before - world.npcs.length, 'non-NPC entries from world.npcs');
+  }
+}
+
 // Relation helpers ------------------------------------------------------
 function getRelation(a, b) {
   // Default to neutral when nothing recorded yet
@@ -641,46 +835,67 @@ function resolvePlayerVerb(text){
   return ACTION.WAIT;
 }
 
-// 1️⃣ Keep a reference to your original parser
-const _parsePlayerInput = parsePlayerInput;
+/* ===================== object-first overrides (TOSS & USE) ===================== */
 
-// 2️⃣ Build a list of every verb phrase mapped to TOSS, longest-first
-const tossVerbs = Object
-  .entries(PLAYER_VERB_MAP)
-  .filter(([phrase, act]) => act === ACTION.TOSS)
-  .map(([phrase]) => phrase)
-  .sort((a, b) => b.length - a.length);
+const OBJ_FIRST_ACTIONS = [ACTION.TOSS, ACTION.USE];
 
-// 3️⃣ Override parsePlayerInput to catch any of those toss verbs
-parsePlayerInput = function(raw) {
+/* verbs for object-first actions, longest-first for greedy match */
+let _verbsByActionObjFirst = null;
+function getObjFirstVerbIndex(){
+  if (_verbsByActionObjFirst) return _verbsByActionObjFirst;
+  const byAct = {};
+  for (const [phrase, act] of Object.entries(PLAYER_VERB_MAP)) {
+    if (!OBJ_FIRST_ACTIONS.includes(act)) continue;
+    (byAct[act] ||= []).push(phrase);
+  }
+  for (const act of OBJ_FIRST_ACTIONS) {
+    byAct[act] = (byAct[act] || []).sort((a,b)=> b.length - a.length);
+  }
+  _verbsByActionObjFirst = byAct;
+  return _verbsByActionObjFirst;
+}
+
+/* try to parse: "VERB <object> (at|on|onto|toward|towards|into|against) <npc>" */
+function tryParseObjectFirst(raw){
   if (typeof raw !== 'string') raw = '';
   const trimmed = raw.trim();
   const lower   = trimmed.toLowerCase();
+  const byAct   = getObjFirstVerbIndex();
 
-  for (const verb of tossVerbs) {
-    const vl = verb.toLowerCase();
-    // match "verb <rest>"
-    if (lower.startsWith(vl + ' ')) {
+  const PREP_RX = /\s+(?:at|on|onto|toward|towards|into|against)\s+/i;
+
+  for (const act of OBJ_FIRST_ACTIONS){
+    const verbs = byAct[act];
+    for (const verb of verbs){
+      const vl = verb.toLowerCase();
+      if (!lower.startsWith(vl + ' ')) continue;
+
       const rest = trimmed.slice(verb.length).trim();
-      // split on " at " or " on "
-      const parts = rest.match(/^(.+?)\s+(?:at|on)\s+(.+)$/i);
-      if (parts) {
-        return {
-          action: ACTION.TOSS,
-          item:   parts[1].toLowerCase(),
-          target: parts[2].toLowerCase()
-        };
+      const parts = rest.split(PREP_RX);
+      if (parts.length === 2){
+        const itemText   = parts[0].trim();
+        const targetText = parts[1].trim();
+        if (itemText && targetText){
+          return {
+            action: act,
+            item:   itemText.toLowerCase(),
+            target: targetText.toLowerCase()
+          };
+        }
       }
-      // no "at/on" found—we'll just treat rest as target
-      return {
-        action: ACTION.TOSS,
-        item:   null,
-        target: rest.toLowerCase()
-      };
+      // if we matched the verb but no preposition, let the normal parser handle it
+      return null;
     }
   }
+  return null;
+}
 
-  // 4️⃣ fallback to your original parser for everything else
+/* keep a reference to your original parser and wrap it */
+const _parsePlayerInput = parsePlayerInput;
+
+parsePlayerInput = function(raw){
+  const objFirst = tryParseObjectFirst(raw);
+  if (objFirst) return objFirst;
   return _parsePlayerInput(raw);
 };
 
@@ -732,11 +947,11 @@ const P = {
   lookHdr: "👀 You see these things:",
 
   /* property gain */
-  take:    "🏆 **Score.** You got the {X}!",
+  take:    "🏆 **Score.** You got {X}!",
 
   /* apology outcomes */
-  apoGood: "🙏 **Nice.** The {NPC} is with you!",
-  apoBad:  "😔 **Too bad.** The {NPC} rejected you.",
+  apoGood: "🙏 **Nice.** {NPC} is with you!",
+  apoBad:  "😔 **Too bad.** {NPC} rejected you.",
 
   /* verbal aggression */
   harass: [
@@ -830,7 +1045,33 @@ function pushRelationChange(bullets, src, dst, status) {
 /* Push the single, table-driven death bullet -------------------- */
 function pushDeathLine(arr, victim){
   const verb = pick(getActionVerbs('was killed'));   // returns 'dead'
-  arr.push(`💀 the ${fmtName(victim.name)} is ${verb}.`);
+  arr.push(`💀 ${fmtName(victim.name)} is ${verb}.`);
+}
+
+/* ================================================================ *
+ *  Death bookkeeping (idempotent): sets state + pushes 💀 line     *
+ * ================================================================ */
+function markKilled(victim, bulletsArr){
+  if (!victim || victim.name === PLAYER_ID) return;     // player can’t die
+  if (!victim.alive) return;                            // already processed
+
+  victim.alive = false;
+
+  // free any bind item to the world
+  if (victim.boundItem){
+    world.objects.push({ ...victim.boundItem, inWorld: true, heldBy: null });
+    victim.boundItem = null;
+  }
+
+  // remove any bound-person token representing this victim (if your helpers exist)
+  try { removeBoundToken && removeBoundToken(victim.name); } catch {}
+
+  // stats + body object
+  world.deaths = (world.deaths || 0) + 1;
+  world.objects.push({ name: 'body', emoji: '💀', inWorld: true, heldBy: null });
+
+  // always append the canonical death line
+  pushDeathLine(bulletsArr, victim);   // e.g., “💀 <NPC> is dead.”
 }
 
 function setAggressor(target, name) {
@@ -866,10 +1107,13 @@ function applyPlayerAction({ action, target, item }) {
       return `| ${o.emoji || ''} **${o.name}** | ${status} |`;
     }).join('\n') || '| _Nothing_ | — |';
 
-    const npcLines = world.npcs.map(n => {
-      const extra = n.bound && n.boundItem ? ' ' + n.boundItem.emoji : '';
-      return `| ${n.emoji}${extra} **${n.name}** | ${getRelation('you', n.name)} |`;
-    }).join('\n') || '| _Nobody_ | — |';
+    const npcLines = world.npcs
+      .filter(n => n.alive)
+      .map(n => {
+        const extra = n.bound && n.boundItem ? ' ' + n.boundItem.emoji : '';
+        return `| ${n.emoji}${extra} **${n.name}** | ${getRelation('you', n.name)} |`;
+      })
+      .join('\n') || '| _Nobody_ | — |';
 
     /* single header row; separator auto-removed by tableMDtoHTML */
     const mdTable = `| Item | Status |
@@ -893,32 +1137,46 @@ function applyPlayerAction({ action, target, item }) {
 
     out = htmlInv;                // already HTML, no markdown needed
 
-  // ───────── take / drop ───────────────────────────────────────────────
-  } else if (action === ACTION.TAKE) {
-    world.agency++;                                // ← NEW
-    if (!target) { out = '_Take what?_'; }
-    else {
-      const idx = world.objects.findIndex(o => o.name === target && o.inWorld && !o.heldBy);
-      if (idx < 0)      out = `🤔 No **${target}** here.`;
+    /* ───────── take / drop ─────────────────────────────────────────────── */
+    } else if (action === ACTION.TAKE) {
+      if (!target) { out = '_Take what?_'; }
       else {
-        const [obj] = world.objects.splice(idx, 1);
-        world.player.inventory.push(obj.name);
-        out = fmt(P.take, obj.name);
+        // 1) prefer loose world object
+        let idx = world.objects.findIndex(o => o.name === target && o.inWorld && !o.heldBy && !o.isBoundNPC);
+        if (idx >= 0) {
+          const [obj] = world.objects.splice(idx, 1);
+          world.player.inventory.push(obj.name);
+          out = fmt(P.take, obj.name);
+        } else {
+          // 2) allow “taking custody” of a bound NPC token
+          const tok = findBoundTokenByName(target);
+          if (tok) {
+            transferBoundToken(target, 'you');
+            out = fmt(P.take, target);
+          } else {
+            out = `🤔 No **${target}** here.`;
+          }
+        }
       }
-    }
 
-  } else if (action === ACTION.DROP) {
-    world.agency++;                                // ← NEW
-    if (!target) { out = '_Drop what?_'; }
-    else {
-      const i = world.player.inventory.indexOf(target);
-      if (i < 0) out = `🤔 You don’t have **${target}**.`;
+    } else if (action === ACTION.DROP) {
+      if (!target) { out = '_Drop what?_'; }
       else {
-        world.player.inventory.splice(i, 1);
-        world.objects.push({ name: target, emoji: getObjectEmoji(target), inWorld: true, heldBy: null });
-        out = `🫳 You dropped **${target}**.`;
+        // dropping a bound token just puts it “down” (still bound) in the world
+        const tok = findBoundTokenByName(target);
+        if (tok && tok.heldBy === 'you') {
+          dropBoundToken(target);
+          out = `🫳 You set down ${fmtObject(tok)}.`;
+        } else {
+          const i = world.player.inventory.indexOf(target);
+          if (i < 0) out = `🤔 You don’t have **${target}**.`;
+          else {
+            world.player.inventory.splice(i, 1);
+            world.objects.push({ name: target, emoji: getObjectEmoji(target), inWorld: true, heldBy: null });
+            out = `🫳 You dropped **${target}**.`;
+          }
+        }
       }
-    }
 
   // ───────── apologize ────────────────────────────────────────────────
   } else if (action === ACTION.APOLOGIZE) {
@@ -938,124 +1196,179 @@ function applyPlayerAction({ action, target, item }) {
     }
 
   // ───────── violence bucket ───────────────────────────────────────────
-  } else if ([ACTION.HARASS, ACTION.ASSAULT, ACTION.BEAT, ACTION.BIND, ACTION.TOSS, ACTION.USE]
-             .includes(action)) {
+  } else if ([ACTION.HARASS, ACTION.ASSAULT, ACTION.BEAT, ACTION.BIND, ACTION.TOSS, ACTION.USE].includes(action)) {
 
-    world.agency++;                                // ← NEW
+    /* restore agency bump */
+    world.agency++;
 
-    if (!target)                out = '_Target who?_';
-    else {
+    if (!target) {
+      out = '_Target who?_';
+
+    } else {
       const npc = world.npcs.find(n => n.name === target && n.alive);
-      if (!npc)                 out = `Nobody named **${target}** here.`;
-      else {
-        let objName = item || null,
-            objDef  = null;
-        if (objName) {
-          if (!world.player.inventory.includes(objName)) {
-            out = `🤔 You don’t have **${objName}**.`;
-          } else {
-            objDef = OBJECTS_TABLE.find(o => o.name === objName);
-          }
+      if (!npc) {
+        out = `Nobody named **${target}** here.`;
+
+      } else {
+        let objName = item || null;
+        let objDef  = null;
+
+        // resolve held object (if any)
+        if (objName && world.player.inventory.includes(objName)) {
+          objDef = OBJECTS_TABLE.find(o => o.name === objName) || null;
         }
 
-        if (!out) switch (action) {
+        switch (action) {
 
-          case ACTION.HARASS:
+          case ACTION.HARASS: {
             out = pick(P.harass);
-            const newRel = escalate('you', npc.name, 'sus');
+            escalate('you', npc.name, 'sus');
             npc.lastAggressor = 'you';
             break;
+          }
 
-          case ACTION.ASSAULT:
-            out = pick(P.hit);
-            escalate('you', npc.name, 'hostile');
-            npc.lastAggressor = 'you';
-            break;
-
-          /* ────────── BEAT (player melee attack) ───────────────────────── */
-          case ACTION.BEAT: {
-            if (!objDef) { out = '_Beat with what?_'; break; }
-
-            /* player’s one-liner (“💥 Pow!” etc.) -------------------------- */
-            out = pick(P.hit);
-
-            /* escalate hostility & bookkeeping ---------------------------- */
+          case ACTION.ASSAULT: {
+            out = pick(P.hit);                    // your “💥 Pow!” line
             escalate('you', npc.name, 'hostile');
             npc.lastAggressor = 'you';
             world.violence++;
 
-            /* ---------- lethality (never kills the player) --------------- */
-            const lethal = (npc.name !== PLAYER_ID) && (Math.random() < 0.25);
-            if (lethal) {
+            if (npc.bound) {                      // bound target ⇒ guaranteed death
+              const killV = pick(getActionVerbs('killed (with attack)'));
+              playerExtraBullets.push(`${fmtName('you')} ${killV} ${fmtTarget(npc)}.`);
               npc.alive = false;
-
-              /* bullet: object killed victim (table-driven wording) */
-              const killVerb = pick(getActionVerbs('was killed'));      // -> 'dead'
-              playerExtraBullets.push(`${npc.emoji} <b>${npc.name}</b> ${killVerb}.`);
-              pushDeathLine(playerExtraBullets, npc);                   // 💀 line
-
-              /* free any bind-item */
               if (npc.boundItem){
                 world.objects.push({ ...npc.boundItem, inWorld:true, heldBy:null });
                 npc.boundItem = null;
               }
+              markKilled(npc, playerExtraBullets);
+              world.deaths++;
+              world.objects.push({ name:'body', emoji:'💀', inWorld:true, heldBy:null });
+            }
+            break;
+          }
+
+          /* ────────── BEAT (player melee attack) — single, actor-centric bullet ───── */
+          case ACTION.BEAT: {
+            if (!objDef) { out = '_Beat with what?_'; break; }
+
+            out = pick(P.hit);                        // player bubble only
+            escalate('you', npc.name, 'hostile');
+            npc.lastAggressor = 'you';
+            world.violence++;
+
+            const forcedKill = npc.bound;
+            const randomKill = !forcedKill && Math.random() < 0.25;
+            const didKill    = (npc.name !== PLAYER_ID) && (forcedKill || randomKill);
+
+            if (didKill) {
+              npc.alive = false;
+              if (npc.boundItem){
+                world.objects.push({ ...npc.boundItem, inWorld:true, heldBy:null });
+                npc.boundItem = null;
+              }
+              pushDeathLine(playerExtraBullets, npc);           // 💀 line only
               world.deaths++;
               world.objects.push({ name:'body', emoji:'💀', inWorld:true, heldBy:null });
             }
 
-            /* ---------- 25 % chance weapon breaks ------------------------ */
+            // 25% weapon break → push only the “broken” effect bullet
             if (Math.random() < 0.25) {
               world.player.inventory = world.player.inventory.filter(n => n !== objName);
-
-              /* bullet: “<object> broken.” (table-driven wording) */
-              const breakVerb = pick(getActionVerbs('break'));          // -> 'broken'
-              playerExtraBullets.push(`${objDef.emoji} <b>${objDef.name}</b> ${breakVerb}.`);
+              const breakV = pick(getActionVerbs('break'));     // e.g., “broken”
+              playerExtraBullets.push(`${objDef.emoji} <b>${objDef.name}</b> ${breakV}.`);
             }
-
             break;
           }
 
-          case ACTION.BIND:
-            if (!objDef || objDef.type !== 'bind') {
-              out = '_Need something to bind with._'; break;
-            }
+          case ACTION.BIND: {
+            if (!objDef || objDef.type !== 'bind') { out = '_Need something to bind with._'; break; }
+
             if (Math.random() < 0.8) {
-              npc.bound = true;
+              npc.bound      = true;
+              npc.boundItem  = objDef;
               out = pick(P.bound);
               world.player.inventory = world.player.inventory.filter(n => n !== objName);
               escalate('you', npc.name, 'hostile');
+              createBoundToken?.(npc, 'you');
               npc.lastAggressor = 'you';
+              world.violence++;
             } else {
               out = pick(P.miss);
-              bump('you', npc.name, RELATION.SUSPICIOUS);
+              escalate('you', npc.name, 'sus');
             }
             break;
+          }
 
+          /* ────────── TOSS / USE (player projectile) — single bullet ─────── */
           case ACTION.TOSS:
-          case ACTION.USE:
-            if (!objDef || objDef.type !== 'projectile') {
-              out = '_Need a throwable object._'; break;
-            }
+          case ACTION.USE: {
+            let tok = null;
+            if (!objDef && objName) tok = findBoundTokenByName?.(objName);
+            const isTok = !!(tok && tok.heldBy === 'you');
+            if (!objDef && !isTok) { out = '_Need a throwable object._'; break; }
+
             const hit = Math.random() < 0.75;
-            out = hit ? pick(P.hit) : pick(P.miss);
+            out = hit ? pick(P.hit) : pick(P.miss);          // player bubble only
+
             escalate('you', npc.name, hit ? 'hostile' : 'sus');
             npc.lastAggressor = 'you';
-            world.player.inventory = world.player.inventory.filter(n => n !== objName);
-            world.objects.push({ name: objName, emoji: objDef.emoji, inWorld: true, heldBy: null });
+            if (hit) world.violence++;
+
+            // leave the hand
+            if (isTok) dropBoundToken?.(tok.name);
+            else {
+              world.player.inventory = world.player.inventory.filter(n => n !== objName);
+              world.objects.push({ name: objName, emoji: objDef.emoji, inWorld:true, heldBy:null });
+            }
+
+            if (hit) {
+              const forcedKill = npc.bound;
+              const randomKill = !forcedKill && !isTok && Math.random() < 0.30;
+              const didKill    = (npc.name !== PLAYER_ID) && (forcedKill || randomKill);
+
+              if (didKill) {
+                npc.alive = false;
+                if (npc.boundItem){
+                  world.objects.push({ ...npc.boundItem, inWorld:true, heldBy:null });
+                  npc.boundItem = null;
+                }
+                pushDeathLine(playerExtraBullets, npc);        // 💀 line only
+                world.deaths++;
+                world.objects.push({ name:'body', emoji:'💀', inWorld:true, heldBy:null });
+              }
+
+              // If projectile is a bound person, they might die on impact (💀 only)
+              if (isTok && Math.random() < 0.35) {
+                const thrown = world.npcs.find(n => n.name === tok.name);
+                if (thrown && thrown.alive) {
+                  thrown.alive = false;
+                  if (thrown.boundItem){
+                    world.objects.push({ ...thrown.boundItem, inWorld:true, heldBy:null });
+                    thrown.boundItem = null;
+                  }
+                  removeBoundToken?.(thrown.name);
+                  pushDeathLine(playerExtraBullets, thrown);
+                  world.deaths++;
+                  world.objects.push({ name:'body', emoji:'💀', inWorld:true, heldBy:null });
+                }
+              }
+            }
             break;
-        }
+          }
+
+        } // end switch(action)
       }
     }
 
-
-  } else {                               // unknown / fallback
+  } else {
     out = P.unknown;
   }
 
   world.player.prevAction = action;
 
-  const propsAfter = world.player.inventory.length;
-  if (propsAfter > propsBefore) world.properties += propsAfter - propsBefore;
+  // const propsAfter = world.player.inventory.length;
+  // if (propsAfter > propsBefore) world.properties += propsAfter - propsBefore;
 
   return out;
 }
@@ -1067,14 +1380,137 @@ if (typeof globalThis !== 'undefined') {
   globalThis.applyPlayerAction = applyPlayerAction;
 }
 
+function pruneDeadNPCs() {
+  if (!world || !Array.isArray(world.npcs)) return;
+
+  const dead = world.npcs.filter(n => !n.alive);
+  if (!dead.length) return;
+
+  // Helper: free an object/token into the world (avoid duplicates)
+  const loosenObject = (name) => {
+    if (!name) return;
+    const entry = world.objects.find(o => o.name === name);
+    if (entry) {
+      entry.inWorld = true;
+      entry.heldBy  = null;
+    } else {
+      world.objects.push({
+        name,
+        emoji: getObjectEmoji(name),
+        inWorld: true,
+        heldBy: null
+      });
+    }
+  };
+
+  for (const d of dead) {
+    // 1) Drop anything in the dead NPC's inventory (incl. bound tokens by name)
+    if (Array.isArray(d.inventory)) {
+      for (const itemName of d.inventory) loosenObject(itemName);
+      d.inventory.length = 0;
+    }
+
+    // 2) Free any world.objects entries that still claim the dead as holder
+    for (const obj of world.objects) {
+      if (obj.heldBy === d.name) {
+        obj.heldBy = null;
+        obj.inWorld = true;
+      }
+    }
+
+    // 3) If the corpse was bound to an item (zip tie/rope), drop that item
+    if (d.boundItem) {
+      world.objects.push({
+        name:  d.boundItem.name,
+        emoji: d.boundItem.emoji,
+        inWorld: true,
+        heldBy: null
+      });
+      d.boundItem = null;
+    }
+
+    // 4) Clean up social graph & dangling pointers
+    if (world.relations?.has(d.name)) world.relations.delete(d.name);
+    if (world.relations) {
+      for (const [, m] of world.relations) m.delete?.(d.name);
+    }
+    for (const n of world.npcs) {
+      if (n.lastAggressor === d.name) n.lastAggressor = null;
+      if (n.lastPartner   === d.name) n.lastPartner   = null;
+    }
+  }
+
+  // 5) Physically remove dead from scene (bodies are added elsewhere on kill)
+  world.npcs = world.npcs.filter(n => n.alive);
+}
 function getAllNPCNamesInPlay() {
-  return world.npcs.map(n => n.name);
+  return world.npcs.filter(n => n.alive).map(n => n.name);
 }
-function getAllObjectNamesInPlay() {
-  const inWorld = world.objects.filter(o => o.inWorld && !o.heldBy).map(o => o.name);
-  const held = world.npcs.flatMap(n => n.inventory);
-  return [...new Set([...inWorld, ...held])];
+function getAllObjectNamesInPlay(){
+  const names = new Set();
+
+  // loose / held objects
+  for (const o of (world.objects || [])) {
+    if (!o || !o.name) continue;
+    names.add(o.name.toLowerCase());
+  }
+
+  // player inventory
+  for (const n of (world.player?.inventory || [])) {
+    if (n) names.add(String(n).toLowerCase());
+  }
+
+  // npc inventories
+  for (const npc of (world.npcs || [])) {
+    for (const n of (npc.inventory || [])) {
+      if (n) names.add(String(n).toLowerCase());
+    }
+  }
+  return [...names];
 }
+
+function isObjectInPlay(name){
+  if (!name) return false;
+  const needle = name.toLowerCase();
+  return getAllObjectNamesInPlay().includes(needle);
+}
+
+/* Remove duplicate loose copies of unique objects; keep the first one. */
+function dedupeLooseObjects(){
+  if (!world?.objects) return;
+  const seen = new Set();
+  const keep = [];
+  for (const o of world.objects){
+    if (!o?.name) continue;
+    const key = o.name.toLowerCase();
+
+    if (ALLOW_DUPLICATE_OBJECTS.has(o.name)) { keep.push(o); continue; }
+
+    // only dedupe *loose* duplicates (inWorld & not held)
+    if (o.inWorld && !o.heldBy){
+      if (seen.has(key)) continue;   // drop extra loose duplicates
+      seen.add(key);
+      keep.push(o);
+    } else {
+      keep.push(o);                   // held objects are authoritative
+    }
+  }
+  world.objects = keep;
+}
+
+/* Optional sanity check: warn if OBJECTS_TABLE defines duplicate names */
+(function warnDuplicateObjectDefs(){
+  if (!Array.isArray(OBJECTS_TABLE)) return;
+  const byName = new Map();
+  for (const def of OBJECTS_TABLE){
+    const k = String(def.name || '').toLowerCase();
+    if (!k) continue;
+    byName.set(k, (byName.get(k) || 0) + 1);
+  }
+  for (const [k,count] of byName){
+    if (count > 1) console.warn('Duplicate OBJECTS_TABLE name:', k, 'x', count);
+  }
+})();
 
 // --- 3. Spawning Logic ---
 /* ================================================================
@@ -1106,6 +1542,7 @@ function spawnNPC() {
   seedNpcInventory(npc);
 
   // 4. register in world
+  npc.isNpc = true;
   world.npcs.push(npc);
   return npc;
 }
@@ -1131,39 +1568,43 @@ function seedNpcInventory(npc) {
   });
 }
 
-function spawnObject() {
-  // Only objects not already in play and not in any NPC inventory, up to MAX_OBJECTS
-  const inPlay = getAllObjectNamesInPlay();
-  const candidates = OBJECTS_TABLE.filter(o =>
-    !inPlay.includes(o.name) &&
-    o.name !== "body" // special, not counted here
-  );
+function spawnObject(){
+  dedupeLooseObjects();  // scrub before choosing
+
+  // candidates = objects not already in play (unless duplicates allowed)
+  const inPlay = new Set(getAllObjectNamesInPlay());
+  const candidates = OBJECTS_TABLE.filter(o => {
+    if (!o?.name) return false;
+    if (ALLOW_DUPLICATE_OBJECTS.has(o.name)) return true;
+    return !inPlay.has(o.name.toLowerCase());
+  });
+
   if (!candidates.length) return null;
-  const obj = { ...pick(candidates), inWorld: true, heldBy: null };
+
+  const def = pick(candidates);
+  const obj = {
+    name:  def.name,
+    emoji: def.emoji || '',
+    inWorld: true,
+    heldBy: null
+  };
   world.objects.push(obj);
   return obj;
 }
 
-/* ======================================================================
- *  decideNpcAction(npc)   → { type, target, object }
- *  – smarter weapon selection:
- *      projectile  → throw
- *      bind item   → bind
- *      melee item  → beat
- * ====================================================================== */
 /* ===================================================================
- *  NPC AI — pick target + action  (prefers weapons if owned)
+ *  NPC AI — pick target + action (now seeds friendliness + apologies)
  * =================================================================== */
 function decideNpcAction(npc) {
-  // 1️⃣  Build list of living, unbound NPCs + player stub
+  // 1) Living pool (+ player stub). Keep bound out so we don’t attack hogtied folks.
   const living = world.npcs.filter(n => n.name !== npc.name && n.alive && !n.bound);
   living.push({ name: 'you', emoji: PLAYER_EMOJI, alive: true, bound: false });
 
-  // 2️⃣  Nuke stale pointers
+  // 2) Clean up stale pointers
   if (npc.lastAggressor && !living.some(n => n.name === npc.lastAggressor)) npc.lastAggressor = null;
-  if (npc.lastPartner    && !living.some(n => n.name === npc.lastPartner))    npc.lastPartner    = null;
+  if (npc.lastPartner   && !living.some(n => n.name === npc.lastPartner))   npc.lastPartner   = null;
 
-  // 3️⃣  Revenge → thread
+  // 3) Revenge / thread
   let target = npc.lastAggressor
     ? living.find(n => n.name === npc.lastAggressor)
     : null;
@@ -1171,21 +1612,26 @@ function decideNpcAction(npc) {
     target = living.find(n => n.name === npc.lastPartner);
   }
 
-  // 4️⃣  Weighted by relation
+  // 4) Relation-weighted pick (allow FRIEND pick so HELP can happen)
   if (!target && living.length) {
     const hostile    = living.filter(n => getRelation(npc.name, n.name) === RELATION.HOSTILE);
     const suspicious = living.filter(n => getRelation(npc.name, n.name) === RELATION.SUSPICIOUS);
     const friendly   = living.filter(n => getRelation(npc.name, n.name) === RELATION.FRIENDLY);
-    target = hostile[0] || suspicious[0] || friendly[0] || pick(living);
+
+    // 40%: prefer a FRIEND when any exist (so HELP fires often)
+    if (friendly.length && Math.random() < 0.40) {
+      target = pick(friendly);
+    } else {
+      target = hostile[0] || suspicious[0] || friendly[0] || pick(living);
+    }
   }
 
-  // 5️⃣  Gather inventory
+  // 5) Inventory → weapon choice
   const invDefs    = (npc.inventory || []).map(n => OBJECTS_TABLE.find(o => o.name === n)).filter(Boolean);
   const projectile = invDefs.find(d => d.type === 'projectile');
   const bindItem   = invDefs.find(d => d.type === 'bind');
   const meleeItem  = invDefs.find(d => !d.type);
 
-  // weapon chooser helper
   const chooseWeapon = () => {
     if (projectile && meleeItem) return Math.random() < 0.5
       ? { type: 'throw', object: projectile.name }
@@ -1196,55 +1642,44 @@ function decideNpcAction(npc) {
     return { type: 'assault', object: null };
   };
 
-  // 6️⃣  Decide based on relation + your old probabilities
-  if (!target) {
-    return { type: 'idle', target: null, object: null };
-  }
+  // 6) Decide based on relation (with new FRIENDLY seeding / apologies)
+  if (!target) return { type: 'idle', target: null, object: null };
 
   const rel = getRelation(npc.name, target.name);
   const r   = Math.random();
 
+  // HOSTILE: mostly violence, tiny chance to apologize
   if (rel === RELATION.HOSTILE) {
-    // 100% violence, prefer weapons
+    if (r < 0.05) return { type: 'apologize', target, object: null }; // rare de-escalation
     return { ...chooseWeapon(), target };
   }
 
+  // SUSPICIOUS: violence/harass/steal, with some apologies mixed in
   if (rel === RELATION.SUSPICIOUS) {
-    if (r < 0.40)      return { ...chooseWeapon(), target };
-    if (r < 0.70)      return { type: 'harass', target, object: null };
-                       return { type: 'steal',  target, object: null };
+    if (r < 0.10)      return { type: 'apologize', target, object: null }; // can convert to FRIENDLY
+    if (r < 0.50)      return { ...chooseWeapon(), target };
+    if (r < 0.80)      return { type: 'harass', target, object: null };
+                        return { type: 'steal',  target, object: null };
   }
 
+  // FRIENDLY: only express help (your requested behavior)
   if (rel === RELATION.FRIENDLY) {
-    if (r < 0.40) {
-      return { type: 'help', target, object: null };
-    } else {
-      // try to help your friend by picking on someone who's suspicious/hostile toward you
-      const foes = world.npcs.filter(n =>
-        getRelation(n.name, npc.name) === RELATION.SUSPICIOUS ||
-        getRelation(n.name, npc.name) === RELATION.HOSTILE
-      );
-      if (foes.length) {
-        const foe = pick(foes);
-        return getRelation(foe.name, npc.name) === RELATION.SUSPICIOUS
-          ? { type: 'harass',  target: foe, object: null }
-          : { type: 'assault', target: foe, object: null };
-      }
-      // fallback to a simple idle if no one to help
-      return { type: 'idle', target: null, object: null };
-    }
+    return { type: 'help', target, object: null };
   }
 
-  // RELATION.NEUTRAL → split old 30% idle into idle/idle2, then provoke
-  if (r < 0.15) {         // 15%
-    return { type: 'idle',  target, object: null };
-  } else if (r < 0.30) {  // next 15%
-    return { type: 'idle2', target, object: null };
-  } else if (r < 0.65) {  // 35%
-    return { type: 'harass', target, object: null };
-  } else {                // 35%
-    return { type: 'steal',  target, object: null };
+  // NEUTRAL: seed friendliness sometimes so “help” + “becoming friendly” can appear
+  // 20% help → sets relation FRIENDLY in the switch and pushes a friendly-change line
+  // else your original neutral mix split between idle/idle2/harass/steal
+  if (rel === RELATION.NEUTRAL) {
+    if (r < 0.20)      return { type: 'help',   target, object: null }; // seed FRIENDLY
+    if (r < 0.35)      return { type: 'idle',   target: null, object: null };
+    if (r < 0.50)      return { type: 'idle2',  target: null, object: null };
+    if (r < 0.85)      return { type: 'harass', target, object: null };
+                        return { type: 'steal',  target, object: null };
   }
+
+  // Fallback (shouldn’t hit)
+  return { type: 'idle', target: null, object: null };
 }
 
 /* ================================================================
@@ -1252,23 +1687,158 @@ function decideNpcAction(npc) {
  *  – merges “X hit Y” + “Y drops Z” → single bullet
  *    simple pattern-match; extend later as needed
  * ================================================================ */
+/* ================================================================
+ *  groupBullets(arr) – smarter subject grouping
+ *    - merges “X hit Y …” + “Y drops …”
+ *    - merges adjacent bullets with the same actor:  “A … . A … .”
+ *    - folds the first later same-actor line into that actor’s
+ *      spawn line: “A appears. …A taunts B.” → “A appears, then taunts B.”
+ * ================================================================ */
+/* ================================================================
+ *  groupBullets(arr) – smarter subject grouping
+ *    - merges “X hit Y …” + “Y drops …”
+ *    - merges adjacent bullets with the same actor:  “A … . A … .”
+ *    - folds the first later same-actor line into that actor’s
+ *      spawn line: “A appears. …A taunts B.” → “A appears and taunts B.”
+ * ================================================================ */
+/* ================================================================
+ *  groupBullets(arr) – aggressive subject grouping
+ *    • merges “A … with <obj>.” + “B drops …” → “A … with <obj> and b drops …”
+ *    • then folds ALL immediately-following same-actor bullets into the first
+ *      (“A … and … and …”), stopping at a skull line or different actor.
+ * ================================================================ */
+/* ================================================================
+ *  groupBullets(arr) – aggressive same-actor folding
+ *    • still merges “hit … with …” + “drops …”
+ *    • then folds ALL later same-actor lines into the first,
+ *      even if separated by other actors, stopping at:
+ *        - a 💀 death line,
+ *        - a line that targets the player,
+ *        - or end of the turn segment.
+ *    • Intervening lines remain in place; the actor’s later clauses
+ *      are appended to their first line with “and …”.
+ * ================================================================ */
+/* ===================================================================
+ * groupBullets(arr)
+ * - Fold consecutive bullets that share the SAME ACTOR into one line:
+ *   "🎭 actor shows up." + "🎭 actor searches."
+ *   → "🎭 actor shows up and searches."
+ * - Stops folding if a different subject appears or a death-line shows up.
+ * - Only merges *adjacent* lines (by design).
+ * =================================================================== */
+/* ================================================================
+ *  groupBullets(arr) – smarter subject grouping
+ *    - merges “X hit Y …” + “Y drops …”
+ *    - merges adjacent bullets with the same actor:  “A … . A … .”
+ *    - folds the first later same-actor line into that actor’s
+ *      spawn line: “A appears. …A taunts B.” → “A appears, then taunts B.”
+ * ================================================================ */
+/* ================================================================
+ *  groupBullets(arr) – smarter subject grouping
+ *    - merges “X hit Y …” + “Y drops …”
+ *    - merges adjacent bullets with the same actor:  “A … . A … .”
+ *    - folds the first later same-actor line into that actor’s
+ *      spawn line: “A appears. …A taunts B.” → “A appears and taunts B.”
+ * ================================================================ */
 function groupBullets(arr) {
+  if (!Array.isArray(arr) || !arr.length) return arr.slice();
+
   const out = [];
+  const dropped = new Set();
+
+  const spawnVerbs = getActionVerbs('spawn');
+  const hitVerbs   = getActionVerbs('hit (with attack)');
+
+  const isSkull = s => /^\s*💀/.test(s);
+
+  const actorOf = (s) => {
+    // grab the “<emoji> the <b>Name</b>” (or “<emoji> <b>Name</b>”) front
+    const m = s.match(/^\s*(?:[^<]|<(?!\/?b>))*?<b>[^<]+<\/b>/);
+    return m ? m[0] : null;
+  };
+
+  const restOf = (s) => {
+    const m = s.match(/^\s*(?:[^<]|<(?!\/?b>))*?<b>[^<]+<\/b>(.*)$/);
+    return m ? m[1].trim() : s.trim();
+  };
+
+  const containsAny = (s, words) =>
+    words && words.some(v => new RegExp(`\\b${escapeRegExp(v)}\\b`).test(s));
+
+  const isSpawnLine = (s) => containsAny(restOf(s), spawnVerbs);
+  const isHitLine   = (s) => containsAny(s, hitVerbs) && /\bwith\b/.test(s);
+  const isDropsLine = (s) => /\bdrops\b/.test(s);
+
+  const joinAnd = (base, tail) => {
+    const left = base.replace(/\.\s*$/, '');
+    const right = tail.replace(/^\s+/, '');
+    const startsWithTag = right.startsWith('<');
+    const tailText = startsWithTag ? right : right.replace(/^([A-Z])/, c => c.toLowerCase());
+    return `${left} and ${tailText}`;
+  };
+
+  // --- pass 1: walk original list and merge adjacent same-actor lines
+  //     while keeping your “hit → drops” special case
   for (let i = 0; i < arr.length; i++) {
-    const cur  = arr[i];
+    if (dropped.has(i)) continue;
+
+    let cur = arr[i];
     const next = arr[i + 1];
 
-    // look for “… hits …” followed by “… drops …”
-    if (next && / hits .* with /.test(cur) && / drops /.test(next)) {
-      const merged = cur.replace('.', ',') + ' and ' + next.toLowerCase();
+    // 1) “hit…with …” + “drops …” → single bullet joined with “and”
+    if (next && !dropped.has(i + 1) && isHitLine(cur) && isDropsLine(next)) {
+      const merged = cur.replace(/\.\s*$/, ' and ') + next.trim().replace(/^[A-Z]/, c => c.toLowerCase());
       out.push(merged);
-      i++;                    // skip next
+      dropped.add(i + 1);
       continue;
     }
+
+    // 2) Merge *adjacent* bullets that share the same actor (non-death)
+    const a1 = actorOf(cur);
+    if (a1 && !isSkull(cur)) {
+      let j = i + 1;
+      while (j < arr.length) {
+        if (dropped.has(j)) { j++; continue; }
+        const nxt = arr[j];
+        if (isSkull(nxt)) break;
+        const a2 = actorOf(nxt);
+        if (a2 && a2 === a1) {
+          cur = joinAnd(cur, restOf(nxt));
+          dropped.add(j);
+          j++;
+        } else {
+          break;
+        }
+      }
+    }
+
     out.push(cur);
   }
+
+  // --- pass 2: fold the first later same-actor line into its spawn line
+  for (let i = 0; i < out.length; i++) {
+    const line = out[i];
+    if (!isSpawnLine(line)) continue;
+
+    const actor = actorOf(line);
+    if (!actor) continue;
+
+    for (let j = i + 1; j < out.length; j++) {
+      const nxt = out[j];
+      if (isSkull(nxt)) continue;
+      const a2 = actorOf(nxt);
+      if (a2 && a2 === actor) {
+        out[i] = joinAnd(out[i], restOf(nxt));
+        out.splice(j, 1);
+        break;
+      }
+    }
+  }
+
   return out;
 }
+
+function escapeRegExp(s){ return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
 /* ================================================================
  *  prioritizePlayerBullets(arr)
@@ -1286,8 +1856,10 @@ function nextTurn(playerCmd, onFinish) {
   turn += 1;
   let bullets = [];
 
+  // at the top of nextTurn(), replacing your current playerExtraBullets push:
   if (playerExtraBullets.length){
-    bullets.push(...playerExtraBullets);
+    const PLAYER_ACTOR_RE = new RegExp(`^\\s*${PLAYER_EMOJI}\\s*<b>you<\\/b>`, 'i');
+    bullets.push(...playerExtraBullets.filter(b => !PLAYER_ACTOR_RE.test(b)));
     playerExtraBullets = [];          // reset buffer
   }
 
@@ -1300,7 +1872,7 @@ function nextTurn(playerCmd, onFinish) {
     for (let i = 0; i < 3; i++){
       const npc = spawnNPC();
       if (npc){
-        bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${pick(getActionVerbs('spawn'))}.`);
+        bullets.push(`${fmtActor(npc)} ${pick(getActionVerbs('spawn'))}.`);
       }
     }
   }
@@ -1308,12 +1880,15 @@ function nextTurn(playerCmd, onFinish) {
   if (turn % SPAWN_INTERVAL === 0){
 
     /* — NPC spawn (narrated) — */
-    if (world.npcs.length < MAX_NPCS){
-      const npc = spawnNPC();
-      if (npc){
-        bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${pick(getActionVerbs('spawn'))}.`);
+    if (turn % SPAWN_INTERVAL === 0) {
+      if (world.npcs.filter(n => n.alive).length < MAX_NPCS) {
+        const npc = spawnNPC();
+        if (npc) bullets.push(`${fmtActor(npc)} ${pick(getActionVerbs("spawn"))}.`);
       }
     }
+
+    // clean accidental dupes before we attempt any spawn
+    dedupeLooseObjects();
 
     /* — object spawn (silent) — */
     if (world.objects.filter(o => o.inWorld && !o.heldBy).length < MAX_OBJECTS){
@@ -1322,41 +1897,48 @@ function nextTurn(playerCmd, onFinish) {
   }
 
   /* ------------------------------------------------ NPC ACTIONS ----- */
-  const npcOrder = shuffle(world.npcs.filter(n => n.alive));
+  /* scrub any stray non-NPCs (objects/tokens) each turn */
+  purgeNonNpcActors?.();
+
+  /* only real, living NPCs get to act this turn */
+  const npcOrder = shuffle((world.npcs || []).filter(isRealNpc));
+  const killedThisTurn = new Set();
 
   for (const npc of npcOrder) {
+    // safety: skip anything not a real/live NPC, or already killed earlier this turn
+    if (!isRealNpc(npc) || !npc.alive || killedThisTurn.has(npc.name)) continue;
 
-    /* bound NPCs can only squirm */
+    // Only emote while bound *and not being held as a token*
     if (npc.bound) {
-      bullets.push(
-        `${npc.emoji} the <b>${npc.name}</b> ` +
-        `${pick(getActionVerbs('anything while bound'))}.`
-      );
+      if (!isBoundHeld?.(npc.name)) {
+        bullets.push(`${fmtActor(npc)} ${pick(getActionVerbs('anything while bound'))}.`);
+      }
       continue;
     }
-
     const { type, target, object } = decideNpcAction(npc);
+
+    // if target just died earlier in this turn, silently skip this action
+    if (target && (killedThisTurn.has(target.name) || target.alive === false)) continue;
 
     switch (type) {
       /* ───────────── idle ───────────────────────────────────────────── */
       case 'idle': {
         const verb = pick(getActionVerbs('idle'));
-        bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${verb}.`);
+        bullets.push(`${fmtActor(npc)} ${verb}.`);
         break;
       }
-
 
       /* ───────────── idle2 ──────────────────────────────────────────── */
       case 'idle2': {
         const verb = pick(getActionVerbs('idle2'));
-        bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${verb}.`);
+        bullets.push(`${fmtActor(npc)} ${verb}.`);
         break;
       }
-      
-      /* ───────────── harass (make sus) ───────────────────────────────── */
+
+      /* ───────────── harass (make sus) ──────────────────────────────── */
       case 'harass': {
         const verb = pick(getActionVerbs('becoming sus'));
-        bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${verb} ${fmtTarget(target)}.`);
+        bullets.push(`${fmtActor(npc)} ${verb} ${fmtTarget(target)}.`);
         escalate(npc.name, target.name, 'sus');
         setAggressor(target, npc.name);
         break;
@@ -1364,152 +1946,308 @@ function nextTurn(playerCmd, onFinish) {
 
       /* ───────────── steal / take ─────────────────────────────────────── */
       case 'steal': {
-        // ❶ Try stealing from target’s inventory
-        if (target && target.inventory && target.inventory.length) {
-          const objName = pick(target.inventory);
-          const objDef  = OBJECTS_TABLE.find(o => o.name === objName) || {};
+        const victimIsPlayer = target && target.name === PLAYER_ID;
+        const victimInv = victimIsPlayer
+          ? (world.player.inventory || [])
+          : (target && target.inventory) ? target.inventory : [];
+
+        // ❶ Prefer stealing from the victim’s inventory (player or NPC)
+        if (target && victimInv.length) {
+          const objName = pick(victimInv);
+          const tok     = findBoundTokenByName(objName);                    // if it's a bound person
+          const objDef  = tok ? null : (OBJECTS_TABLE.find(o => o.name === objName) || { emoji: '' });
           const success = Math.random() < 0.7;
+
           if (success) {
-            target.inventory = target.inventory.filter(n => n !== objName);
-            npc.inventory.push(objName);
+            // remove from victim (strings only)
+            if (victimIsPlayer) {
+              world.player.inventory = world.player.inventory.filter(n => n !== objName);
+            } else {
+              target.inventory = target.inventory.filter(n => n !== objName);
+            }
+
+            // give to thief
+            if (tok) {
+              transferBoundToken(tok.name, npc.name);                       // custody transfer
+            } else {
+              npc.inventory.push(objName);
+            }
+
+            const emojiPiece = tok ? tok.emoji : (objDef.emoji || '');
             const verb = pick(getActionVerbs('steal'));
-            bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${verb} the ${objDef.emoji} <b>${objName}</b> from the ${fmtTarget(target)}.`);
+            bullets.push(`${fmtActor(npc)} ${verb} ${emojiPiece} <b>${objName}</b> from ${fmtTarget(target)}.`);
+
             escalate(npc.name, target.name, 'hostile');
             setAggressor(target, npc.name);
+
           } else {
-            bullets.push(`${npc.emoji} the <b>${npc.name}</b> tries to steal from the ${fmtTarget(target)} but fails.`);
-            escalate(npc.name, target.name, 'sus');
+            bullets.push(`${fmtActor(npc)} tries to steal from ${fmtTarget(target)} but fails.`);
+            const newRel = escalate(npc.name, target.name, 'sus');
+            pushRelationChange(bullets, npc.name, target.name, newRel);
           }
-        } else {
-          // ❷ Otherwise grab a loose object
-          const loose = world.objects.find(o => o.inWorld && !o.heldBy);
-          if (loose) {
-            const verb = pick(getActionVerbs('steal'));
-            bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${verb} the ${loose.emoji} <b>${loose.name}</b>.`);
+          break;
+        }
+
+        // ❷ Otherwise swipe a loose object/token from the world
+        const loose = world.objects.find(o => o.inWorld && !o.heldBy);
+        if (loose) {
+          const verb = pick(getActionVerbs('steal'));
+          bullets.push(`${fmtActor(npc)} ${verb} ${loose.emoji} <b>${loose.name}</b>.`);
+
+          if (loose.isBoundNPC) {
+            // pickup bound person (custody)
+            transferBoundToken(loose.name, npc.name);
+          } else {
             npc.inventory.push(loose.name);
             loose.inWorld = false;
             loose.heldBy  = npc.name;
-          } else {
-            bullets.push(`${npc.emoji} the <b>${npc.name}</b> feels lacking.`);
           }
+        } else {
+          bullets.push(`${fmtActor(npc)} feels lacking.`);
         }
         break;
       }
 
-      /* ───────────── assault (bare-handed) ──────────────────────────── */
+      /* ───────── assault (bare-handed) ──────────────────────────── */
       case 'assault': {
         const verb = pick(getActionVerbs('assault (no weapon)'));
-        bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${verb} ${fmtTarget(target)}.`);
+        let line = `${fmtActor(npc)} ${verb} ${fmtTarget(target)}.`;
+
+        // bound target ⇒ guaranteed death (never kills the player)
+        const forcedKill = target.bound && target.name !== PLAYER_ID;
+        if (forcedKill) {
+          const killV = pick(getActionVerbs('killed (with attack)')); // mutilates/…
+          line += ` ${npc.emoji} <b>${npc.name}</b> ${killV} ${fmtTarget(target)}.`;
+        }
+
+        // push attack line first
+        bullets.push(line);
+
+        // then apply death side-effects + 💀 line (only if we killed)
+        if (forcedKill) {
+          target.alive = false;
+          if (target.boundItem) {
+            world.objects.push({ ...target.boundItem, inWorld:true, heldBy:null });
+            target.boundItem = null;
+          }
+          pushDeathLine(bullets, target);
+          world.deaths++;
+          world.objects.push({ name:'body', emoji:'💀', inWorld:true, heldBy:null });
+        }
+
         escalate(npc.name, target.name, 'hostile');
         setAggressor(target, npc.name);
         world.violence++;
         break;
       }
 
-      /* ───────────── bind (rope, zip tie, etc.) ───────────────────────── */
+      /* ───────────── bind (rope, zip tie, etc.) ─────────────────────── */
       case 'bind': {
+        // NPCs may not bind the player — reroute to assault
+        if (target && (target.name === PLAYER_ID || (target.name||'').toLowerCase() === 'you')) {
+          const verb = pick(getActionVerbs('assault (no weapon)'));
+          bullets.push(`${fmtActor(npc)} ${verb} ${fmtTarget(target)}.`);
+          escalate(npc.name, target.name, 'hostile');
+          setAggressor(target, npc.name);
+          world.violence++;
+          break;
+        }
+
         const objDef = OBJECTS_TABLE.find(o => o.name === object && o.type === 'bind');
-        if (!objDef) { 
-          // fallback to miss
-          const miss = pick(getActionVerbs('missed (by bind)'));
-          bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${miss} ${fmtTarget(target)}.`);
+        if (!objDef) {
+          // no bind tool? fall back to bare-handed assault instead of fake “bind miss”
+          const verb = pick(getActionVerbs('assault (no weapon)'));
+          bullets.push(`${fmtActor(npc)} ${verb} ${fmtTarget(target)}.`);
+          escalate(npc.name, target.name, 'hostile');
+          setAggressor(target, npc.name);
+          world.violence++;
+          break;
+        }
+
+        const bindV   = pick(getActionVerbs('bind'));               // attacker’s attempt
+        const success = Math.random() < 0.8;
+
+        if (success) {
+          // success: single bind line
+          bullets.push(
+            `${fmtActor(npc)} ${bindV} ${fmtTarget(target)} ` +
+            `with ${objDef.emoji} <b>${objDef.name}</b>.`
+          );
+          target.bound     = true;
+          target.boundItem = objDef;
+          npc.inventory    = npc.inventory.filter(n => n !== objDef.name);
+          escalate(npc.name, target.name, 'hostile');
+          setAggressor(target, npc.name);
+          world.violence++;
+          createBoundToken(target, npc.name);   // target becomes a carried token (object)
+
         } else {
-          const verb   = pick(getActionVerbs('bind'));
-          const success = Math.random() < 0.8;
-          if (success) {
-            bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${verb} ${fmtTarget(target)} with the ${objDef.emoji} <b>${objDef.name}</b>.`);
-            target.bound     = true;
-            target.boundItem = objDef;
-            npc.inventory    = npc.inventory.filter(n => n !== objDef.name);
-            escalate(npc.name, target.name, 'hostile');
-            setAggressor(target, npc.name);
-            world.violence++;
-          } else {
-            const miss = pick(getActionVerbs('missed (by bind)'));
-            bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${miss} ${fmtTarget(target)}.`);
-            escalate(npc.name, target.name, 'sus');
-          }
+          // failure: (1) attacker’s attempt, then (2) victim evasion using “missed (by bind)”
+          bullets.push(
+            `${fmtActor(npc)} ${bindV} ${fmtTarget(target)} ` +
+            `with ${objDef.emoji} <b>${objDef.name}</b>.`
+          );
+          const evadeV = pick(getActionVerbs('missed (by bind)'));  // victim’s verbs (evades/dodges…)
+          bullets.push(
+            `${target.emoji}  <b>${target.name}</b> ${evadeV} ` +
+            `${fmtActor(npc)}.`
+          );
+
+          const newRel = escalate(npc.name, target.name, 'sus');
+          setAggressor(target, npc.name);       // failed attempt still provokes retaliation
+          pushRelationChange?.(bullets, npc.name, target.name, newRel);
         }
         break;
       }
-
-      /* ───────────── beat (melee weapon) ──────────────────────────────── */
+      /* ────────── beat (melee weapon) — actor-centric single line ────── */
       case 'beat': {
         const objDef = OBJECTS_TABLE.find(o => o.name === object && o.type !== 'bind');
-        if (objDef) {
-          const verbHit  = pick(getActionVerbs('hit (with attack)'));
-          let   line     = `${npc.emoji} the <b>${npc.name}</b> ${verbHit} ${fmtTarget(target)} with the ${objDef.emoji} <b>${objDef.name}</b>.`;
-          // 25% lethal
-          if (target.name !== PLAYER_ID && Math.random() < 0.25) {
-            const verbKill = pick(getActionVerbs('killed (with attack)'));
-            line += ` ${objDef.emoji} <b>${objDef.name}</b> ${verbKill} ${fmtTarget(target)}.`;
-            pushDeathLine(bullets, target);
-          }
-          bullets.push(line);
-          escalate(npc.name, target.name, 'hostile');
-          setAggressor(target, npc.name);
-          world.violence++;
-        } else {
-          // no weapon fallback to assault
+        if (!objDef) {
           const verb = pick(getActionVerbs('assault (no weapon)'));
-          bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${verb} ${fmtTarget(target)}.`);
+          bullets.push(`${fmtActor(npc)} ${verb} ${fmtTarget(target)}.`);
           escalate(npc.name, target.name, 'hostile');
           setAggressor(target, npc.name);
           world.violence++;
+          break;
         }
+
+        // decide outcome (bound victim ⇒ guaranteed kill; player never dies)
+        const forcedKill = target.bound && target.name !== PLAYER_ID;
+        const randomKill = !forcedKill && target.name !== PLAYER_ID && Math.random() < 0.25;
+        const isKill     = forcedKill || randomKill;
+
+        const verb = pick(getActionVerbs(isKill ? 'killed (with attack)' : 'hit (with attack)'));
+        const line = `${fmtActor(npc)} ${verb} ${fmtTarget(target)} ` +
+                     `with ${objDef.emoji} <b>${objDef.name}</b>.`;
+        bullets.push(line);
+
+        if (isKill) {
+          target.alive = false;
+          if (target.boundItem) {
+            world.objects.push({ ...target.boundItem, inWorld:true, heldBy:null });
+            target.boundItem = null;
+          }
+          pushDeathLine(bullets, target);               // 💀 <NPC> is dead.
+          world.deaths++;
+          world.objects.push({ name:'body', emoji:'💀', inWorld:true, heldBy:null });
+        }
+
+        escalate(npc.name, target.name, 'hostile');
+        setAggressor(target, npc.name);
+        world.violence++;
         break;
       }
 
-      /* ───────────── throw / projectile────────────────────────────────── */
+      /* ────────── throw / projectile — actor-centric single line ─────── */
       case 'throw': {
         const objDef = OBJECTS_TABLE.find(o => o.name === object && o.type === 'projectile');
-        if (objDef) {
-          const verbThrow = pick(getActionVerbs('throw'));
-          let line = `${npc.emoji} the <b>${npc.name}</b> ${verbThrow} the ${objDef.emoji} <b>${objDef.name}</b> at ${fmtTarget(target)}.`;
-          const hit = Math.random() < 0.75;
-          if (hit) {
-            const verbHit = pick(getActionVerbs('hit (with attack)'));
-            line += ` ${objDef.emoji} <b>${objDef.name}</b> ${verbHit} ${fmtTarget(target)}.`;
-            if (target.name !== PLAYER_ID && Math.random() < 0.30) {
-              const verbKill = pick(getActionVerbs('killed (with attack)'));
-              line += ` ${objDef.emoji} <b>${objDef.name}</b> ${verbKill} ${fmtTarget(target)}.`;
-              pushDeathLine(bullets, target);
+        if (!objDef) {
+          const missV = pick(getActionVerbs('misses'));
+          bullets.push(`${fmtActor(npc)} ${missV} ${fmtTarget(target)}.`);
+          escalate(npc.name, target.name, 'sus');
+          break;
+        }
+
+        const hit = Math.random() < 0.75;
+        let didKill = false;
+
+        if (hit) {
+          const forcedKill = target.bound && target.name !== PLAYER_ID;
+          const randomKill = !forcedKill && target.name !== PLAYER_ID && Math.random() < 0.30;
+          didKill = forcedKill || randomKill;
+
+          const verb = pick(getActionVerbs(didKill ? 'killed (with attack)' : 'hit (with attack)'));
+          bullets.push(
+            `${fmtActor(npc)} ${verb} ${fmtTarget(target)} ` +
+            `with ${objDef.emoji} <b>${objDef.name}</b>.`
+          );
+
+          if (didKill) {
+            target.alive = false;
+            if (target.boundItem) {
+              world.objects.push({ ...target.boundItem, inWorld:true, heldBy:null });
+              target.boundItem = null;
             }
-          } else {
-            const miss = pick(getActionVerbs('misses'));
-            line += ` ${objDef.emoji} <b>${objDef.name}</b> ${miss}.`;
+            pushDeathLine(bullets, target);
+            world.deaths++;
+            world.objects.push({ name:'body', emoji:'💀', inWorld:true, heldBy:null });
           }
-          bullets.push(line);
-          // object falls
-          npc.inventory = npc.inventory.filter(n => n !== objDef.name);
-          world.objects.push({ name: objDef.name, emoji: objDef.emoji, inWorld: true, heldBy: null });
-          escalate(npc.name, target.name, hit ? 'hostile' : 'sus');
-          world.violence += hit ? 1 : 0;
+
+          escalate(npc.name, target.name, 'hostile');
+          world.violence++;
         } else {
-          // fallback if no projectile
-          const verb = pick(getActionVerbs('misses'));
-          bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${verb} ${fmtTarget(target)}.`);
+          const missV = pick(getActionVerbs('misses'));
+          bullets.push(
+            `${fmtActor(npc)} ${missV} ${fmtTarget(target)} ` +
+            `with ${objDef.emoji} <b>${objDef.name}</b>.`
+          );
           escalate(npc.name, target.name, 'sus');
         }
+
+        // projectile always leaves the hand
+        npc.inventory = npc.inventory.filter(n => n !== objDef.name);
+        world.objects.push({ name: objDef.name, emoji: objDef.emoji, inWorld:true, heldBy:null });
+
+        setAggressor(target, npc.name);
         break;
       }
 
-      /* ───────────── help / friendly assist ──────────────────────────── */
+      /* ───────────── help / friendly assist ─────────────────────────── */
       case 'help': {
-        const verb = pick(getActionVerbs('becoming friendly'));
-        bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${verb} ${fmtTarget(target)}.`);
+        const verb = pick(getActionVerbs('help (friendly, no target)'));
+        bullets.push(`${fmtActor(npc)} ${verb} ${fmtTarget(target)}.`);
+
+        // Lock in friendliness both ways and narrate the change
+        ensureRelation(npc.name, target.name);
+        setRelation(npc.name,    target.name, RELATION.FRIENDLY);
+        setRelation(target.name, npc.name,    RELATION.FRIENDLY);
+        pushRelationChange(bullets, npc.name, target.name, RELATION.FRIENDLY);
+
+        npc.lastPartner = target.name;
         break;
       }
 
-      /* ───────────── catch-all defaults to idle so nobody is silent —─── */
+      /* ───────── apologize (NPC → NPC/player) ───────────────────────── */
+      case 'apologize': {
+        const curRel  = getRelation(npc.name, target.name);
+        const verbAp  = pick(getActionVerbs('apologize'));
+        const verbRej = pick(getActionVerbs('reject apology'));
+
+        bullets.push(`${fmtActor(npc)} ${verbAp} ${fmtTarget(target)}.`);
+
+        // Acceptance: 25% if relationship is sus/hostile, else auto-accept when not negative
+        const canImprove = (curRel === RELATION.HOSTILE || curRel === RELATION.SUSPICIOUS);
+        const accepted   = canImprove ? (Math.random() < 0.25) : true;
+
+        if (accepted) {
+          const next = (curRel === RELATION.HOSTILE) ? RELATION.SUSPICIOUS
+                     : (curRel === RELATION.SUSPICIOUS) ? RELATION.FRIENDLY
+                     : RELATION.FRIENDLY;
+          setRelation(npc.name, target.name, next);
+          setRelation(target.name, npc.name, next);
+          pushRelationChange(bullets, npc.name, target.name, next);
+        } else {
+          bullets.push(`${fmtTarget(target)} ${verbRej} ${fmtActor(npc)}.`);
+        }
+
+        npc.lastPartner = target.name;
+        break;
+      }
+
+      /* default → idle so nobody is silent */
       default: {
         const verb = pick(getActionVerbs('idle'));
-        bullets.push(`${npc.emoji} the <b>${npc.name}</b> ${verb}.`);
+        bullets.push(`${fmtActor(npc)} ${verb}.`);
       }
     }
-  }   // end for-loop over npcOrder
+  }
+
+  pruneDeadNPCs();
 
   // === MOOD TEXT ===
+  // Blanket resync so pickMoodText() reads fresh, truthful state.
+  resyncWorldMoodVars();
+
   let moodText = pickMoodText();
 
   // === PROMPT ===
@@ -1517,9 +2255,6 @@ function nextTurn(playerCmd, onFinish) {
 
   // reset theft flags for the next turn
   world.npcs.forEach(n => { n.lastStolenBy = null; n.lastStolenWhat = null; });
-
-  // merge causal bullets
-  bullets = groupBullets(bullets);
 
   // ── new “spawn first, then any bullets at you, then everything else” sort
   const spawnVerbs = getActionVerbs("spawn");
@@ -1529,6 +2264,9 @@ function nextTurn(playerCmd, onFinish) {
     return 2;
   }
   bullets.sort((a, b) => rankLine(a) - rankLine(b));
+
+  // merge causal bullets
+  bullets = groupBullets(bullets);
 
   // === HISTORY ===
   world.turnHistory.push({ bullets, moodText, promptText });
@@ -1546,8 +2284,17 @@ function nextTurn(playerCmd, onFinish) {
 
 // --- 5. Flexible Bullet Formatting ---
 function getActionVerbs(type) {
-  let act = BULLET_ACTIONS.find(a => a.type === type);
-  return act ? act.verbs : ["does something"];
+  const row = BULLET_ACTIONS.find(a => a.type === type);
+  if (row) return row.verbs;
+
+  // Dev aid: warn and heuristically fall back to the closest canonical row
+  console.warn('[BULLET_ACTIONS] Unknown verb type:', type);
+  if (/kill/i.test(type)) return (BULLET_ACTIONS.find(a => a.type === 'killed (with attack)') || {}).verbs || ['dead'];
+  if (/hit/i.test(type))  return (BULLET_ACTIONS.find(a => a.type === 'hit (with attack)')     || {}).verbs || ['hits'];
+  if (/miss/i.test(type)) return (BULLET_ACTIONS.find(a => a.type === 'misses')                 || {}).verbs || ['misses'];
+
+  // Final fallback keeps the sim moving but won’t output “does something”
+  return (BULLET_ACTIONS.find(a => a.type === 'idle') || {}).verbs || ['mumbles'];
 }
 
 function getObjectEmoji(objName) {
@@ -1567,11 +2314,10 @@ function verbsForActions(...actions){
 /**
  * Render an NPC (or player) as “emoji [+bindEmoji] the <b>Name</b>”
  */
-function fmtActor(npc) {
+function fmtActor(npc){
   if (!npc) return '';
-  // if they’re bound to something, show that item’s emoji right after them
-  const bindEmoji = npc.bound && npc.boundItem ? npc.boundItem.emoji : '';
-  return `${npc.emoji}${bindEmoji} the <b>${npc.name}</b>`;
+  const extra = (npc.bound && npc.boundItem) ? ` ${npc.boundItem.emoji}` : '';
+  return `${npc.emoji}${extra} <b>${npc.name}</b>`;
 }
 
 /**
@@ -1582,7 +2328,7 @@ function fmtActor(npc) {
 function formatActionBullet(npc, targetNPC, action, verb, obj) {
   const actor     = fmtActor(npc);
   const target    = targetNPC ? fmtTarget(targetNPC) : '';
-  const objectStr = obj ? `${obj.emoji} the <b>${obj.name}</b>` : '';
+  const objectStr = obj ? `${obj.emoji}  <b>${obj.name}</b>` : '';
 
   let s = actor;
 
@@ -1631,7 +2377,7 @@ function pickMoodText() {
 }
 
 // --- 7. UI Rendering & Initialization ---
-// --- New renderTurn with typewriter animation and auto-scroll-to-bottom ---
+// --- TESTING: fast render, split bullets into 2 sections, keep last 10 ---
 function renderTurn(turnNum, playerLine, bullets, moodText, promptText, onFinish) {
   const chatHistory = document.getElementById('chat-history');
   const nextTurnBtn = document.getElementById('next-turn');
@@ -1640,179 +2386,248 @@ function renderTurn(turnNum, playerLine, bullets, moodText, promptText, onFinish
   if (typeof running !== "undefined") running = true;
 
   // Build the main block
-  let wrapper = document.createElement('div');
+  const wrapper = document.createElement('div');
   wrapper.className = 'turn-block';
   wrapper.style.marginBottom = '1.5em';
 
-  // —— PLAYER OUTPUT (above the header) ——
-  let playerDiv = document.createElement('div');
+  // — PLAYER OUTPUT (above headers) —
+  const playerDiv = document.createElement('div');
   playerDiv.style.margin = '0 0 0.6em 0';
-  playerDiv.innerHTML = playerLine.includes('<table')
-  ? playerLine               // already HTML
-  : md(playerLine);          // plain markdown
+  playerDiv.innerHTML = playerLine.includes('<table') ? playerLine : md(playerLine || '');
   wrapper.appendChild(playerDiv);
 
-  /* ----- dynamic “here’s what happened” header & list --------------- */
-  const hasBullets = bullets && bullets.length;
+  // Split bullets into: to YOU vs among NPCs
+  const isToPlayer = (line) => line.includes('<b>you</b>') || line.includes(PLAYER_EMOJI);
+  const toYou   = (bullets || []).filter(isToPlayer);
+  const amongNP = (bullets || []).filter(b => !isToPlayer(b));
 
-  let ul = null;                               // will hold <ul> if needed
-  if (hasBullets) {
-    let header = document.createElement('div');
-    header.className = 'subhdr';               // .subhdr has bold/size CSS
-    header.textContent = "";
-    wrapper.appendChild(header);
+  // === SECTION 1: actions that target YOU ===
+  if (toYou.length) {
+    const hdr = document.createElement('div');
+    hdr.className = 'subhdr';
+    hdr.textContent = "";
+    wrapper.appendChild(hdr);
 
-    ul = document.createElement('ul');
-    ul.style.margin = '0 0 1.2em 1.5em';
-    ul.style.padding = '0';
-    wrapper.appendChild(ul);
+    const ul1 = document.createElement('ul');
+    ul1.style.margin  = '0 0 1.0em 1.2em';
+    ul1.style.padding = '0';
+    toYou.forEach(line => {
+      const li = document.createElement('li');
+      li.style.marginBottom = '0.3em';
+      li.innerHTML = line;
+      ul1.appendChild(li);
+    });
+    wrapper.appendChild(ul1);
   }
 
-  /* ----- mood & prompt containers ---------------------------------- */
-  let moodDiv = document.createElement('div');
+  // === SECTION 2: actions among NPCs ===
+  if (amongNP.length) {
+    const hdr2 = document.createElement('div');
+    hdr2.className = 'subhdr';
+    hdr2.textContent = "🗞️ Here's what's happening:";
+    wrapper.appendChild(hdr2);
+
+    const ul2 = document.createElement('ul');
+    ul2.style.margin  = '0 0 1.0em 1.2em';
+    ul2.style.padding = '0';
+    amongNP.forEach(line => {
+      const li = document.createElement('li');
+      li.style.marginBottom = '0.3em';
+      li.innerHTML = line;
+      ul2.appendChild(li);
+    });
+    wrapper.appendChild(ul2);
+  }
+
+  // — mood & prompt (no typing in testing) —
+  const moodDiv = document.createElement('div');
   moodDiv.style.margin = '1em 0';
   moodDiv.style.color  = '#3b444b';
+  moodDiv.innerHTML    = md(moodText || '');
+  wrapper.appendChild(moodDiv);
 
-  let promptDiv = document.createElement('div');
+  const promptDiv = document.createElement('div');
   promptDiv.style.margin   = '1em 0 0.5em 0';
   promptDiv.style.fontSize = '1.05em';
-
-  wrapper.appendChild(moodDiv);
+  const sentences = (promptText || '').match(/[^.!?]+[.!?]*/g) || [promptText || ''];
+  const nonBold = sentences.slice(0, -1).join('').trim();
+  const last    = (sentences[sentences.length - 1] || '').trim();
+  const finalPrompt = (nonBold ? nonBold + ' ' : '') + (last ? `<b>${last}</b>` : '');
+  promptDiv.innerHTML = finalPrompt;
   wrapper.appendChild(promptDiv);
+
   chatHistory.appendChild(wrapper);
+  chatHistory.scrollTop = chatHistory.scrollHeight;
 
-  let speed = 10;
-  let bulletIdx = 0;
-  let liNodes = [];
-
-  // Improved typewriter for HTML/text chunks
-  function typeBulletWithBold(li, bullet, doneCallback) {
-    // Split into chunks (HTML tags vs text)
-    const chunks = [];
-    const regex = /(<b>.*?<\/b>)/g;
-    let lastIndex = 0, match;
-    while ((match = regex.exec(bullet)) !== null) {
-      if (match.index > lastIndex) {
-        chunks.push({ text: bullet.slice(lastIndex, match.index), isHTML: false });
-      }
-      chunks.push({ text: match[0], isHTML: true });
-      lastIndex = regex.lastIndex;
-    }
-    if (lastIndex < bullet.length) {
-      chunks.push({ text: bullet.slice(lastIndex), isHTML: false });
-    }
-
-    let chunkIdx = 0, charIdx = 0;
-    let buffer = ""; // Always append new chunk to this
-
-    function typeNextChunk() {
-      if (chunkIdx >= chunks.length) {
-        li.innerHTML = buffer; // Done
-        if (doneCallback) doneCallback();
-        return;
-      }
-      const chunk = chunks[chunkIdx];
-      if (chunk.isHTML) {
-        buffer += chunk.text;
-        li.innerHTML = buffer;
-        chunkIdx++;
-        charIdx = 0;
-        setTimeout(typeNextChunk, 50);
-      } else {
-        if (charIdx <= chunk.text.length) {
-          li.innerHTML = buffer + chunk.text.slice(0, charIdx);
-          chatHistory.scrollTop = chatHistory.scrollHeight;
-          charIdx++;
-          setTimeout(typeNextChunk, speed);
-        } else {
-          buffer += chunk.text;
-          chunkIdx++;
-          charIdx = 0;
-          setTimeout(typeNextChunk, 0);
-        }
-      }
-    }
-    typeNextChunk();
+  // keep only last 10 turn blocks
+  while (chatHistory.children.length > 10) {
+    chatHistory.removeChild(chatHistory.firstChild);
   }
 
-  function typeBullets() {
-    if (!bullets.length) {            // NEW – meta actions skip header
-      setTimeout(typeMood, 150);
-      return;
-    }
-    if (bulletIdx < bullets.length) {
-      if (!liNodes[bulletIdx]) {
-        let li = document.createElement('li');
-        li.style.marginBottom = '0.3em';
-        ul.appendChild(li);
-        liNodes[bulletIdx] = li;
-      }
-      typeBulletWithBold(liNodes[bulletIdx], bullets[bulletIdx], function() {
-        bulletIdx++;
-        setTimeout(typeBullets, 90);
-      });
-    } else {
-      setTimeout(typeMood, 500);
-    }
-  }
-
-  function typeMood() {
-    let charIdx = 0;
-    function typeNext() {
-      if (charIdx <= moodText.length) {
-        moodDiv.textContent = moodText.slice(0, charIdx);
-        chatHistory.scrollTop = chatHistory.scrollHeight;
-        charIdx++;
-        setTimeout(typeNext, speed);
-      } else {
-        setTimeout(typePrompt, 150);
-      }
-    }
-    typeNext();
-  }
-
-  function typePrompt() {
-    // Split prompt into sentences, bold the last one only
-    // Handles . ! ? for sentence ends
-    let sentences = promptText.match(/[^.!?]+[.!?]*/g) || [promptText];
-    let nonBold = sentences.slice(0, -1).join('').trim();
-    let last = sentences[sentences.length - 1]?.trim() || '';
-    let full = (nonBold ? nonBold + ' ' : '') + (last ? `<b>${last}</b>` : '');
-
-    let charIdx = 0;
-    function typeNext() {
-      if (charIdx <= full.length) {
-        // Only reveal valid HTML tags or plain text up to current char
-        let current = full.slice(0, charIdx);
-        // If in the middle of a tag, don't output the incomplete tag
-        let openTag = current.lastIndexOf('<');
-        let closeTag = current.lastIndexOf('>');
-        if (openTag > closeTag) {
-          // Omit incomplete tag
-          promptDiv.innerHTML = current.slice(0, openTag);
-        } else {
-          promptDiv.innerHTML = current;
-        }
-        chatHistory.scrollTop = chatHistory.scrollHeight;
-        charIdx++;
-        setTimeout(typeNext, speed);
-      } else {
-        promptDiv.innerHTML = full;
-        nextTurnBtn.disabled = !autoMode ? false : true;
-        if (typeof running !== "undefined") running = false;
-
-        while (chatHistory.children.length > 10) {
-          chatHistory.removeChild(chatHistory.firstChild);
-        }
-
-        if (onFinish) onFinish();
-      }
-    }
-    typeNext();
-  }
-
-  typeBullets();
+  if (typeof running !== "undefined") running = false;
+  nextTurnBtn.disabled = !autoMode ? false : true;
+  if (onFinish) onFinish();
 }
+
+/* ----------------------------------------------------------------------
+   PROD (typewriter + short delay before mood). Same features as testing:
+   - split into “to you” and “among NPCs”
+   - bold last sentence of prompt
+   - last-10 pruning
+   - auto scroll
+   Enable by uncommenting and commenting out the testing version above.
+---------------------------------------------------------------------- */
+// function renderTurn(turnNum, playerLine, bullets, moodText, promptText, onFinish) {
+//   const chatHistory = document.getElementById('chat-history');
+//   const nextTurnBtn = document.getElementById('next-turn');
+//   nextTurnBtn.textContent = '\u2B06';
+//   nextTurnBtn.disabled = true;
+//   if (typeof running !== "undefined") running = true;
+
+//   // ---- speeds (override by setting window.TYPE_* values) ----
+//   const SPEED = {
+//     bulletChar: (typeof window !== 'undefined' && window.TYPE_BULLET_MS)      || 26,
+//     bulletGap:  (typeof window !== 'undefined' && window.TYPE_BULLET_GAP_MS)  || 90,
+//     moodDelay:  (typeof window !== 'undefined' && window.TYPE_MOOD_DELAY_MS)  || 300,
+//     moodChar:   (typeof window !== 'undefined' && window.TYPE_MOOD_MS)        || 22,
+//     promptChar: (typeof window !== 'undefined' && window.TYPE_PROMPT_MS)      || 20,
+//   };
+
+//   // ---- helper: type HTML safely (insert tags atomically) ----
+//   function typeHTML(el, html, perChar, done){
+//     let i = 0, buf = '';
+//     (function step(){
+//       if (i >= html.length) {
+//         el.innerHTML = buf;
+//         done && done();
+//         return;
+//       }
+//       if (html[i] === '<') {
+//         const j = html.indexOf('>', i);
+//         const chunk = (j >= 0) ? html.slice(i, j + 1) : html.slice(i);
+//         buf += chunk; i += chunk.length;
+//         el.innerHTML = buf;
+//         chatHistory.scrollTop = chatHistory.scrollHeight;
+//         setTimeout(step, 0);
+//       } else {
+//         buf += html[i++];
+//         el.innerHTML = buf;
+//         chatHistory.scrollTop = chatHistory.scrollHeight;
+//         setTimeout(step, perChar);
+//       }
+//     })();
+//   }
+
+//   // ---- wrapper block ----
+//   const wrapper = document.createElement('div');
+//   wrapper.className = 'turn-block';
+//   wrapper.style.marginBottom = '1.5em';
+
+//   // Player line (instant; style like a subheader when not a table)
+//   const playerDiv = document.createElement('div');
+//   playerDiv.style.margin = '0 0 0.6em 0';
+//   const isTable = !!(playerLine && playerLine.includes('<table'));
+//   playerDiv.innerHTML = isTable ? (playerLine || '') : md(playerLine || '');
+//   if (!isTable && playerLine) playerDiv.classList.add('subhdr');
+//   wrapper.appendChild(playerDiv);
+
+//   // Split bullets into “to you” vs “among NPCs”
+//   const isToPlayer = (line) => line.includes('<b>you</b>') || line.includes(PLAYER_EMOJI);
+//   const toYou   = (bullets || []).filter(isToPlayer);
+//   const amongNP = (bullets || []).filter(b => !isToPlayer(b));
+
+//   // Headers + ULs
+//   let ulYou = null, ulNP = null, hdrNP = null;
+
+//   if (toYou.length) {
+//     const hdr = document.createElement('div');
+//     hdr.className = 'subhdr';
+//     hdr.textContent = "";
+//     wrapper.appendChild(hdr);
+
+//     ulYou = document.createElement('ul');
+//     ulYou.style.margin = '0 0 1.0em 1.2em';
+//     ulYou.style.padding = '0';
+//     wrapper.appendChild(ulYou);
+//   }
+
+//   if (amongNP.length) {
+//     // Create the header node now but keep it empty; we’ll TYPE it right before that section.
+//     hdrNP = document.createElement('div');
+//     hdrNP.className = 'subhdr';
+//     hdrNP.textContent = "";
+//     wrapper.appendChild(hdrNP);
+
+//     ulNP = document.createElement('ul');
+//     ulNP.style.margin = '0 0 1.0em 1.2em';
+//     ulNP.style.padding = '0';
+//     wrapper.appendChild(ulNP);
+//   }
+
+//   // Mood & Prompt containers
+//   const moodDiv = document.createElement('div');
+//   moodDiv.style.margin = '1em 0';
+//   moodDiv.style.color  = '#3b444b';
+//   wrapper.appendChild(moodDiv);
+
+//   const promptDiv = document.createElement('div');
+//   promptDiv.style.margin   = '1em 0 0.5em 0';
+//   promptDiv.style.fontSize = '1.05em';
+//   wrapper.appendChild(promptDiv);
+
+//   chatHistory.appendChild(wrapper);
+//   chatHistory.scrollTop = chatHistory.scrollHeight;
+
+//   // ---- type lists sequentially (create <li> only when needed) ----
+//   function typeList(lines, ul, idx, next){
+//     if (!lines.length || !ul) return next();
+//     if (idx >= lines.length)  return next();
+//     const li = document.createElement('li');
+//     li.style.marginBottom = '0.3em';
+//     ul.appendChild(li);
+//     typeHTML(li, lines[idx], SPEED.bulletChar, () => {
+//       setTimeout(() => typeList(lines, ul, idx + 1, next), SPEED.bulletGap);
+//     });
+//   }
+
+//   function typeMood(){
+//     setTimeout(() => {
+//       const moodHTML = md(moodText || '');
+//       typeHTML(moodDiv, moodHTML, SPEED.moodChar, typePrompt);
+//     }, SPEED.moodDelay);
+//   }
+
+//   function typePrompt(){
+//     const sentences = (promptText || '').match(/[^.!?]+[.!?]*/g) || [promptText || ''];
+//     const nonBold = sentences.slice(0, -1).join('').trim();
+//     const last    = (sentences[sentences.length - 1] || '').trim();
+//     const html    = (nonBold ? md(nonBold) + ' ' : '') + (last ? `<b>${last}</b>` : '');
+//     typeHTML(promptDiv, html, SPEED.promptChar, finish);
+//   }
+
+//   function finish(){
+//     nextTurnBtn.disabled = !autoMode ? false : true;
+//     if (typeof running !== "undefined") running = false;
+
+//     chatHistory.scrollTop = chatHistory.scrollHeight;
+//     while (chatHistory.children.length > 10) {
+//       chatHistory.removeChild(chatHistory.firstChild);
+//     }
+//     onFinish && onFinish();
+//   }
+
+//   // sequence: to-you bullets → (type header) among-NPC bullets → mood → prompt
+//   typeList(toYou, ulYou, 0, () => {
+//     if (amongNP.length && hdrNP) {
+//       // Type the header right now, then the NPC-vs-NPC bullets
+//       typeHTML(hdrNP, "🗞️ Here's what's happening:", SPEED.bulletChar, () => {
+//         typeList(amongNP, ulNP, 0, typeMood);
+//       });
+//     } else {
+//       typeMood();
+//     }
+//   });
+// }
 
 // --- 8. Run! ---
 // UI mode/runner for auto/manual
@@ -1890,8 +2705,8 @@ nextTurnBtn.addEventListener('click', () => {
   const cmdInput = document.getElementById('player-cmd');
   const chatHist = document.getElementById('chat-history');
 
-  const TYPE_DELAY  = 300;       // ms per char when typing
-  const TURN_DELAY  = 5000;     // ms to wait *after* a turn fully renders
+  const TYPE_DELAY  = 0;       // ms per char when typing
+  const TURN_DELAY  = 1000;     // ms to wait *after* a turn fully renders
   let   turnCount   = 0;
   let   typing      = false;    // typing animation flag
 

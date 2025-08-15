@@ -315,7 +315,7 @@ const OBJECTS_TABLE = [
   { name: "bills", emoji: "🧾", heft: "massive", type: "projectile" },
   { name: "myth", emoji: "🧙", heft: "", type: "" },
   { name: "tax", emoji: "🪙", heft: "", type: "projectile" },
-  { name: "ectoplasm", emoji: "👻", heft: "", type: "bind" },
+  { name: "ectoplasm", emoji: "🫧", heft: "", type: "bind" },
   { name: "dialogue", emoji: "🗨️", heft: "light", type: "" },
   { name: "email", emoji: "📧", heft: "light", type: "" },
   { name: "scandal", emoji: "🔥", heft: "massive", type: "" },
@@ -764,6 +764,44 @@ function purgeNonNpcActors(){
   if (before !== world.npcs.length){
     console.warn('[sanitize] removed', before - world.npcs.length, 'non-NPC entries from world.npcs');
   }
+}
+
+/* ───────────────── summary helpers ───────────────── */
+
+function namesWithRelationToYou(rel){
+  const relMap = world?.relations?.get?.('you');
+  if (!relMap) return [];
+  return [...relMap.entries()]
+    .filter(([, v]) => v === rel)
+    .map(([name]) => world.npcs.find(n => n.name === name && n.alive))
+    .filter(Boolean);
+}
+
+function listActorsInline(arr, max=6){
+  if (!arr.length) return '—';
+  const shown = arr.slice(0, max).map(n => `${n.emoji} <b>${n.name}</b>`);
+  const more  = arr.length > max ? ` +${arr.length - max}` : '';
+  return shown.join(', ') + more;
+}
+
+/* Turn calcCrimeFromBullets() into 1–2 summary lines */
+function buildCrimeSummaryLines(bullets){
+  const { meter, glyph, stats } = calcCrimeFromBullets(bullets);
+
+  // Line 1 — meter + counts (all on one line)
+  const line1 =
+    `🧮 <b>Crime</b> ${glyph} — `
+    + `deaths ${stats.deaths}, arrests ${stats.arrests}, `
+    + `attacks ${stats.attacks}, thefts ${stats.thefts}.`;
+
+  // Line 2 — friends / enemies w.r.t you (separate line)
+  const friends = namesWithRelationToYou(RELATION.FRIENDLY);
+  const enemies = namesWithRelationToYou(RELATION.HOSTILE);
+  const line2 =
+    `🧭 <b>You</b> — friends: ${listActorsInline(friends)}; `
+    + `enemies: ${listActorsInline(enemies)}.`;
+
+  return [line1, line2];
 }
 
 // Relation helpers ------------------------------------------------------
@@ -1596,30 +1634,27 @@ function spawnObject(){
  *  NPC AI — pick target + action (now seeds friendliness + apologies)
  * =================================================================== */
 function decideNpcAction(npc) {
-  // 1) Living pool (+ player stub). Keep bound out so we don’t attack hogtied folks.
-  const living = world.npcs.filter(n => n.name !== npc.name && n.alive && !n.bound);
+  // 1) Living pool (+ player stub). Don’t target bound.
+  const living = (world.npcs || []).filter(n => n.name !== npc.name && n.alive && !n.bound);
   living.push({ name: 'you', emoji: PLAYER_EMOJI, alive: true, bound: false });
 
-  // 2) Clean up stale pointers
+  // 2) Clear stale pointers
   if (npc.lastAggressor && !living.some(n => n.name === npc.lastAggressor)) npc.lastAggressor = null;
   if (npc.lastPartner   && !living.some(n => n.name === npc.lastPartner))   npc.lastPartner   = null;
 
-  // 3) Revenge / thread
-  let target = npc.lastAggressor
-    ? living.find(n => n.name === npc.lastAggressor)
-    : null;
-  if (!target && npc.lastPartner) {
-    target = living.find(n => n.name === npc.lastPartner);
-  }
+  // 3) Revenge / continue thread
+  let target = npc.lastAggressor ? living.find(n => n.name === npc.lastAggressor) : null;
+  if (!target && npc.lastPartner) target = living.find(n => n.name === npc.lastPartner);
 
-  // 4) Relation-weighted pick (allow FRIEND pick so HELP can happen)
+  // 4) Relation-weighted pick (lower friend bias)
   if (!target && living.length) {
-    const hostile    = living.filter(n => getRelation(npc.name, n.name) === RELATION.HOSTILE);
-    const suspicious = living.filter(n => getRelation(npc.name, n.name) === RELATION.SUSPICIOUS);
-    const friendly   = living.filter(n => getRelation(npc.name, n.name) === RELATION.FRIENDLY);
+    const relOf = (a,b)=>getRelation(a,b);
+    const hostile    = living.filter(n => relOf(npc.name, n.name) === RELATION.HOSTILE);
+    const suspicious = living.filter(n => relOf(npc.name, n.name) === RELATION.SUSPICIOUS);
+    const friendly   = living.filter(n => relOf(npc.name, n.name) === RELATION.FRIENDLY);
 
-    // 40%: prefer a FRIEND when any exist (so HELP fires often)
-    if (friendly.length && Math.random() < 0.40) {
+    const friendlyPickBias = 0.20; // ↓ from 0.40 to avoid endless help loops
+    if (friendly.length && Math.random() < friendlyPickBias) {
       target = pick(friendly);
     } else {
       target = hostile[0] || suspicious[0] || friendly[0] || pick(living);
@@ -1642,44 +1677,57 @@ function decideNpcAction(npc) {
     return { type: 'assault', object: null };
   };
 
-  // 6) Decide based on relation (with new FRIENDLY seeding / apologies)
-  if (!target) return { type: 'idle', target: null, object: null };
+  // 6) Decide by relation (with anti-“perma-help” changes)
+  if (!target) return { type:'idle', target:null, object:null };
 
   const rel = getRelation(npc.name, target.name);
   const r   = Math.random();
 
-  // HOSTILE: mostly violence, tiny chance to apologize
+  // HOSTILE: mostly violence; rare apology
   if (rel === RELATION.HOSTILE) {
-    if (r < 0.05) return { type: 'apologize', target, object: null }; // rare de-escalation
+    if (r < 0.05) return { type:'apologize', target, object:null };
     return { ...chooseWeapon(), target };
   }
 
-  // SUSPICIOUS: violence/harass/steal, with some apologies mixed in
+  // SUSPICIOUS: attack/harass/steal; some apologies
   if (rel === RELATION.SUSPICIOUS) {
-    if (r < 0.10)      return { type: 'apologize', target, object: null }; // can convert to FRIENDLY
+    if (r < 0.10)      return { type:'apologize', target, object:null };
     if (r < 0.50)      return { ...chooseWeapon(), target };
-    if (r < 0.80)      return { type: 'harass', target, object: null };
-                        return { type: 'steal',  target, object: null };
+    if (r < 0.80)      return { type:'harass', target, object:null };
+                        return { type:'steal',  target, object:null };
   }
 
-  // FRIENDLY: only express help (your requested behavior)
+  // FRIENDLY: minority help; otherwise needle someone else (prefer foe of the friend)
   if (rel === RELATION.FRIENDLY) {
-    return { type: 'help', target, object: null };
+    // 25% show warmth to the friend
+    if (Math.random() < 0.25) return { type:'help', target, object:null };
+
+    // 75%: pick another actor (prefer those sus/hostile TOWARD the friend) and provoke
+    const friend = target;
+    const pool = living.filter(n => n.name !== friend.name && n.name !== npc.name);
+    const foesOfFriend = pool.filter(n => {
+      const rr = getRelation(n.name, friend.name);
+      return rr === RELATION.SUSPICIOUS || rr === RELATION.HOSTILE;
+    });
+    const pickFrom = foesOfFriend.length ? foesOfFriend : pool;
+    const foe = pickFrom.length ? pick(pickFrom) : null;
+    if (!foe) return { type:'idle', target:null, object:null };
+
+    return Math.random() < 0.70
+      ? { type:'harass', target:foe, object:null }
+      : { type:'steal',  target:foe, object:null };
   }
 
-  // NEUTRAL: seed friendliness sometimes so “help” + “becoming friendly” can appear
-  // 20% help → sets relation FRIENDLY in the switch and pushes a friendly-change line
-  // else your original neutral mix split between idle/idle2/harass/steal
+  // NEUTRAL: tiny chance to seed friendliness; mostly idle/harass/steal
   if (rel === RELATION.NEUTRAL) {
-    if (r < 0.20)      return { type: 'help',   target, object: null }; // seed FRIENDLY
-    if (r < 0.35)      return { type: 'idle',   target: null, object: null };
-    if (r < 0.50)      return { type: 'idle2',  target: null, object: null };
-    if (r < 0.85)      return { type: 'harass', target, object: null };
-                        return { type: 'steal',  target, object: null };
+    if (r < 0.05)      return { type:'help',   target, object:null };  // ↓ from 0.20
+    if (r < 0.20)      return { type:'idle',   target:null, object:null };
+    if (r < 0.35)      return { type:'idle2',  target:null, object:null };
+    if (r < 0.70)      return { type:'harass', target, object:null };
+                        return { type:'steal',  target, object:null };
   }
 
-  // Fallback (shouldn’t hit)
-  return { type: 'idle', target: null, object: null };
+  return { type:'idle', target:null, object:null };
 }
 
 /* ================================================================
@@ -2378,105 +2426,6 @@ function pickMoodText() {
 
 // --- 7. UI Rendering & Initialization ---
 // --- TESTING: fast render, split bullets into 2 sections, keep last 10 ---
-function renderTurn(turnNum, playerLine, bullets, moodText, promptText, onFinish) {
-  const chatHistory = document.getElementById('chat-history');
-  const nextTurnBtn = document.getElementById('next-turn');
-  nextTurnBtn.textContent = '\u2B06';
-  nextTurnBtn.disabled = true;
-  if (typeof running !== "undefined") running = true;
-
-  // Build the main block
-  const wrapper = document.createElement('div');
-  wrapper.className = 'turn-block';
-  wrapper.style.marginBottom = '1.5em';
-
-  // — PLAYER OUTPUT (above headers) —
-  const playerDiv = document.createElement('div');
-  playerDiv.style.margin = '0 0 0.6em 0';
-  playerDiv.innerHTML = playerLine.includes('<table') ? playerLine : md(playerLine || '');
-  wrapper.appendChild(playerDiv);
-
-  // Split bullets into: to YOU vs among NPCs
-  const isToPlayer = (line) => line.includes('<b>you</b>') || line.includes(PLAYER_EMOJI);
-  const toYou   = (bullets || []).filter(isToPlayer);
-  const amongNP = (bullets || []).filter(b => !isToPlayer(b));
-
-  // === SECTION 1: actions that target YOU ===
-  if (toYou.length) {
-    const hdr = document.createElement('div');
-    hdr.className = 'subhdr';
-    hdr.textContent = "";
-    wrapper.appendChild(hdr);
-
-    const ul1 = document.createElement('ul');
-    ul1.style.margin  = '0 0 1.0em 1.2em';
-    ul1.style.padding = '0';
-    toYou.forEach(line => {
-      const li = document.createElement('li');
-      li.style.marginBottom = '0.3em';
-      li.innerHTML = line;
-      ul1.appendChild(li);
-    });
-    wrapper.appendChild(ul1);
-  }
-
-  // === SECTION 2: actions among NPCs ===
-  if (amongNP.length) {
-    const hdr2 = document.createElement('div');
-    hdr2.className = 'subhdr';
-    hdr2.textContent = "🗞️ Here's what's happening:";
-    wrapper.appendChild(hdr2);
-
-    const ul2 = document.createElement('ul');
-    ul2.style.margin  = '0 0 1.0em 1.2em';
-    ul2.style.padding = '0';
-    amongNP.forEach(line => {
-      const li = document.createElement('li');
-      li.style.marginBottom = '0.3em';
-      li.innerHTML = line;
-      ul2.appendChild(li);
-    });
-    wrapper.appendChild(ul2);
-  }
-
-  // — mood & prompt (no typing in testing) —
-  const moodDiv = document.createElement('div');
-  moodDiv.style.margin = '1em 0';
-  moodDiv.style.color  = '#3b444b';
-  moodDiv.innerHTML    = md(moodText || '');
-  wrapper.appendChild(moodDiv);
-
-  const promptDiv = document.createElement('div');
-  promptDiv.style.margin   = '1em 0 0.5em 0';
-  promptDiv.style.fontSize = '1.05em';
-  const sentences = (promptText || '').match(/[^.!?]+[.!?]*/g) || [promptText || ''];
-  const nonBold = sentences.slice(0, -1).join('').trim();
-  const last    = (sentences[sentences.length - 1] || '').trim();
-  const finalPrompt = (nonBold ? nonBold + ' ' : '') + (last ? `<b>${last}</b>` : '');
-  promptDiv.innerHTML = finalPrompt;
-  wrapper.appendChild(promptDiv);
-
-  chatHistory.appendChild(wrapper);
-  chatHistory.scrollTop = chatHistory.scrollHeight;
-
-  // keep only last 10 turn blocks
-  while (chatHistory.children.length > 10) {
-    chatHistory.removeChild(chatHistory.firstChild);
-  }
-
-  if (typeof running !== "undefined") running = false;
-  nextTurnBtn.disabled = !autoMode ? false : true;
-  if (onFinish) onFinish();
-}
-
-/* ----------------------------------------------------------------------
-   PROD (typewriter + short delay before mood). Same features as testing:
-   - split into “to you” and “among NPCs”
-   - bold last sentence of prompt
-   - last-10 pruning
-   - auto scroll
-   Enable by uncommenting and commenting out the testing version above.
----------------------------------------------------------------------- */
 // function renderTurn(turnNum, playerLine, bullets, moodText, promptText, onFinish) {
 //   const chatHistory = document.getElementById('chat-history');
 //   const nextTurnBtn = document.getElementById('next-turn');
@@ -2484,41 +2433,91 @@ function renderTurn(turnNum, playerLine, bullets, moodText, promptText, onFinish
 //   nextTurnBtn.disabled = true;
 //   if (typeof running !== "undefined") running = true;
 
-//   // ---- speeds (override by setting window.TYPE_* values) ----
-//   const SPEED = {
-//     bulletChar: (typeof window !== 'undefined' && window.TYPE_BULLET_MS)      || 26,
-//     bulletGap:  (typeof window !== 'undefined' && window.TYPE_BULLET_GAP_MS)  || 90,
-//     moodDelay:  (typeof window !== 'undefined' && window.TYPE_MOOD_DELAY_MS)  || 300,
-//     moodChar:   (typeof window !== 'undefined' && window.TYPE_MOOD_MS)        || 22,
-//     promptChar: (typeof window !== 'undefined' && window.TYPE_PROMPT_MS)      || 20,
-//   };
+//   // ---------- helpers ----------
+//   const isToPlayer = (line) => line.includes('<b>you</b>') || line.includes(PLAYER_EMOJI);
+//   const safe = (a)=>Array.isArray(a)?a:[];
+//   const verbs = (t)=> safe((typeof getActionVerbs==='function'?getActionVerbs(t):[])||[]);
+//   const hasAny = (s, list)=> list.some(v => new RegExp(`\\b${v.replace(/[.*+?^${}()|[\\]\\\\]/g,'\\$&')}\\b`,'i').test(s));
 
-//   // ---- helper: type HTML safely (insert tags atomically) ----
-//   function typeHTML(el, html, perChar, done){
-//     let i = 0, buf = '';
-//     (function step(){
-//       if (i >= html.length) {
-//         el.innerHTML = buf;
-//         done && done();
-//         return;
-//       }
-//       if (html[i] === '<') {
-//         const j = html.indexOf('>', i);
-//         const chunk = (j >= 0) ? html.slice(i, j + 1) : html.slice(i);
-//         buf += chunk; i += chunk.length;
-//         el.innerHTML = buf;
-//         chatHistory.scrollTop = chatHistory.scrollHeight;
-//         setTimeout(step, 0);
-//       } else {
-//         buf += html[i++];
-//         el.innerHTML = buf;
-//         chatHistory.scrollTop = chatHistory.scrollHeight;
-//         setTimeout(step, perChar);
-//       }
-//     })();
+//   function leadingActorName(html){
+//     const m = html.match(/^\s*[^<]*<b>([^<]+)<\/b>/i);
+//     return m ? m[1] : null;
+//   }
+//   function actorEmojiByName(name){
+//     if (!name) return '';
+//     const npc = (world?.npcs||[]).find(n => n.name === name);
+//     return npc ? npc.emoji : '';
+//   }
+//   function blocks5(score01to10){
+//     const clamped = Math.max(0, Math.min(10, score01to10|0));
+//     const filled = Math.max(0, Math.min(5, Math.round(clamped/2))); // 0..5
+//     const empty  = 5 - filled;
+//     return '▮'.repeat(filled) + '▯'.repeat(empty);
 //   }
 
-//   // ---- wrapper block ----
+//   // ---- compute summary from bullets ----
+//   function buildSummary(bullets){
+//     const deathCount   = bullets.filter(b => /^\s*💀/.test(b)).length;
+
+//     // arrests (successful binds; exclude evade/miss)
+//     const bindVerbs    = verbs('bind');
+//     const missBind     = verbs('missed (by bind)');
+//     const arrestCount  = bullets.filter(b => hasAny(b, bindVerbs) && !hasAny(b, missBind)).length;
+
+//     // attacks (assaults, hits, kills, throws, and misses)
+//     const attackVerbs  = [
+//       ...verbs('assault (no weapon)'),
+//       ...verbs('hit (with attack)'),
+//       ...verbs('killed (with attack)'),
+//       ...verbs('beat (with weapon, medium)'),
+//       ...verbs('throw'),
+//       ...verbs('misses')
+//     ];
+//     const attackCount  = bullets.filter(b => hasAny(b, attackVerbs)).length;
+
+//     // thefts (success + fail)
+//     const stealVerbs   = verbs('steal');
+//     const theftSuccess = bullets.filter(b => hasAny(b, stealVerbs) && !/tries to steal/i.test(b)).length;
+//     const theftFails   = bullets.filter(b => /tries to steal/i.test(b)).length;
+//     const theftCount   = theftSuccess + theftFails;
+
+//     // friends/enemies (actors who targeted YOU)
+//     const warmVerbs    = [...verbs('becoming friendly'), ...verbs('help (friendly, no target)')];
+//     const hostileVerbs = [
+//       ...verbs('assault (no weapon)'),
+//       ...verbs('hit (with attack)'),
+//       ...verbs('killed (with attack)'),
+//       ...verbs('steal'),
+//       ...verbs('throw')
+//     ];
+//     const toYou = bullets.filter(isToPlayer);
+//     const friends = new Set();
+//     const enemies = new Set();
+//     for (const line of toYou){
+//       const actor = leadingActorName(line);
+//       if (!actor) continue;
+//       if (hasAny(line, warmVerbs))     friends.add(actor);
+//       if (hasAny(line, hostileVerbs))  enemies.add(actor);
+//     }
+
+//     // Crime meter: deaths*2 + attacks + thefts - arrests  (clamped 0..10)
+//     let score = (deathCount*2) + attackCount + theftCount - arrestCount;
+//     score = Math.max(0, Math.min(10, score));
+
+//     // Lines
+//     const crimeLine = `Crime: ${blocks5(score)}`;
+//     const statsLine = `Deaths: <b>${deathCount}</b> &bull; Attacks: <b>${attackCount}</b> &bull; Thefts: <b>${theftCount}</b> &bull; Arrests: <b>${arrestCount}</b>`;
+
+//     const fmtList = (namesSet) => {
+//       if (!namesSet || namesSet.size === 0) return '🚫 none';
+//       return [...namesSet].map(n => `${actorEmojiByName(n)} <b>${n}</b>`).join(', ');
+//     };
+//     const relationsLine  = `Enemies: ${fmtList(enemies)} &nbsp;&nbsp;&nbsp; Friends: ${fmtList(friends)}`;
+
+//     return { crimeLine, statsLine, relationsLine, score };
+//   }
+
+//   // ---------- layout ----------
 //   const wrapper = document.createElement('div');
 //   wrapper.className = 'turn-block';
 //   wrapper.style.marginBottom = '1.5em';
@@ -2531,103 +2530,399 @@ function renderTurn(turnNum, playerLine, bullets, moodText, promptText, onFinish
 //   if (!isTable && playerLine) playerDiv.classList.add('subhdr');
 //   wrapper.appendChild(playerDiv);
 
-//   // Split bullets into “to you” vs “among NPCs”
-//   const isToPlayer = (line) => line.includes('<b>you</b>') || line.includes(PLAYER_EMOJI);
+//   // Split bullets
 //   const toYou   = (bullets || []).filter(isToPlayer);
 //   const amongNP = (bullets || []).filter(b => !isToPlayer(b));
 
-//   // Headers + ULs
-//   let ulYou = null, ulNP = null, hdrNP = null;
-
+//   // SECTION 1: to YOU
 //   if (toYou.length) {
 //     const hdr = document.createElement('div');
 //     hdr.className = 'subhdr';
 //     hdr.textContent = "";
 //     wrapper.appendChild(hdr);
 
-//     ulYou = document.createElement('ul');
-//     ulYou.style.margin = '0 0 1.0em 1.2em';
-//     ulYou.style.padding = '0';
-//     wrapper.appendChild(ulYou);
+//     const ul1 = document.createElement('ul');
+//     ul1.style.margin  = '0 0 1.0em 1.2em';
+//     ul1.style.padding = '0';
+//     toYou.forEach(line => {
+//       const li = document.createElement('li');
+//       li.style.marginBottom = '0.3em';
+//       li.innerHTML = line;
+//       ul1.appendChild(li);
+//     });
+//     wrapper.appendChild(ul1);
 //   }
 
+//   // SECTION 2: among NPCs
 //   if (amongNP.length) {
-//     // Create the header node now but keep it empty; we’ll TYPE it right before that section.
-//     hdrNP = document.createElement('div');
-//     hdrNP.className = 'subhdr';
-//     hdrNP.textContent = "";
-//     wrapper.appendChild(hdrNP);
+//     const hdr2 = document.createElement('div');
+//     hdr2.className = 'subhdr';
+//     hdr2.textContent = "Here's what's happening:";
+//     wrapper.appendChild(hdr2);
 
-//     ulNP = document.createElement('ul');
-//     ulNP.style.margin = '0 0 1.0em 1.2em';
-//     ulNP.style.padding = '0';
-//     wrapper.appendChild(ulNP);
+//     const ul2 = document.createElement('ul');
+//     ul2.style.margin  = '0 0 1.0em 1.2em';
+//     ul2.style.padding = '0';
+//     amongNP.forEach(line => {
+//       const li = document.createElement('li');
+//       li.style.marginBottom = '0.3em';
+//       li.innerHTML = line;
+//       ul2.appendChild(li);
+//     });
+//     wrapper.appendChild(ul2);
 //   }
 
-//   // Mood & Prompt containers
+//   // ===== TURN SUMMARY (after bullets, before mood) unless last action was LOOK/INVENTORY =====
+//   const lastAct = world?.player?.prevAction;
+//   const skipSummary = (lastAct === ACTION.LOOK || lastAct === ACTION.INVENTORY);
+//   if (!skipSummary) {
+//     const { crimeLine, statsLine, relationsLine } = buildSummary(bullets || []);
+//     const sumHdr  = document.createElement('div');
+//     sumHdr.className = 'subhdr';
+//     sumHdr.textContent = "Summary";
+//     wrapper.appendChild(sumHdr);
+
+//     const sumUL = document.createElement('ul');
+//     sumUL.style.margin  = '0 0 1.0em 1.2em';
+//     sumUL.style.padding = '0';
+
+//     const liCrime = document.createElement('li');
+//     liCrime.style.marginBottom = '0.3em';
+//     liCrime.innerHTML = crimeLine;
+//     sumUL.appendChild(liCrime);
+
+//     const liStats = document.createElement('li');
+//     liStats.style.marginBottom = '0.3em';
+//     liStats.innerHTML = statsLine; // spelled out, no emojis
+//     sumUL.appendChild(liStats);
+
+//     const liRel = document.createElement('li');
+//     liRel.style.marginBottom = '0.3em';
+//     liRel.innerHTML = relationsLine; // Enemies first, then Friends
+//     sumUL.appendChild(liRel);
+
+//     wrapper.appendChild(sumUL);
+//   }
+
+//   // Mood & Prompt (no typing in testing)
 //   const moodDiv = document.createElement('div');
 //   moodDiv.style.margin = '1em 0';
 //   moodDiv.style.color  = '#3b444b';
+//   moodDiv.innerHTML    = md(moodText || '');
 //   wrapper.appendChild(moodDiv);
 
 //   const promptDiv = document.createElement('div');
 //   promptDiv.style.margin   = '1em 0 0.5em 0';
 //   promptDiv.style.fontSize = '1.05em';
+//   const sentences = (promptText || '').match(/[^.!?]+[.!?]*/g) || [promptText || ''];
+//   const nonBold = sentences.slice(0, -1).join('').trim();
+//   const last    = (sentences[sentences.length - 1] || '').trim();
+//   const finalPrompt = (nonBold ? md(nonBold) + ' ' : '') + (last ? `<b>${last}</b>` : '');
+//   promptDiv.innerHTML = finalPrompt;
 //   wrapper.appendChild(promptDiv);
 
+//   // mount
 //   chatHistory.appendChild(wrapper);
 //   chatHistory.scrollTop = chatHistory.scrollHeight;
 
-//   // ---- type lists sequentially (create <li> only when needed) ----
-//   function typeList(lines, ul, idx, next){
-//     if (!lines.length || !ul) return next();
-//     if (idx >= lines.length)  return next();
-//     const li = document.createElement('li');
-//     li.style.marginBottom = '0.3em';
-//     ul.appendChild(li);
-//     typeHTML(li, lines[idx], SPEED.bulletChar, () => {
-//       setTimeout(() => typeList(lines, ul, idx + 1, next), SPEED.bulletGap);
-//     });
+//   // keep only last 10 turn blocks
+//   while (chatHistory.children.length > 10) {
+//     chatHistory.removeChild(chatHistory.firstChild);
 //   }
 
-//   function typeMood(){
-//     setTimeout(() => {
-//       const moodHTML = md(moodText || '');
-//       typeHTML(moodDiv, moodHTML, SPEED.moodChar, typePrompt);
-//     }, SPEED.moodDelay);
-//   }
-
-//   function typePrompt(){
-//     const sentences = (promptText || '').match(/[^.!?]+[.!?]*/g) || [promptText || ''];
-//     const nonBold = sentences.slice(0, -1).join('').trim();
-//     const last    = (sentences[sentences.length - 1] || '').trim();
-//     const html    = (nonBold ? md(nonBold) + ' ' : '') + (last ? `<b>${last}</b>` : '');
-//     typeHTML(promptDiv, html, SPEED.promptChar, finish);
-//   }
-
-//   function finish(){
-//     nextTurnBtn.disabled = !autoMode ? false : true;
-//     if (typeof running !== "undefined") running = false;
-
-//     chatHistory.scrollTop = chatHistory.scrollHeight;
-//     while (chatHistory.children.length > 10) {
-//       chatHistory.removeChild(chatHistory.firstChild);
-//     }
-//     onFinish && onFinish();
-//   }
-
-//   // sequence: to-you bullets → (type header) among-NPC bullets → mood → prompt
-//   typeList(toYou, ulYou, 0, () => {
-//     if (amongNP.length && hdrNP) {
-//       // Type the header right now, then the NPC-vs-NPC bullets
-//       typeHTML(hdrNP, "🗞️ Here's what's happening:", SPEED.bulletChar, () => {
-//         typeList(amongNP, ulNP, 0, typeMood);
-//       });
-//     } else {
-//       typeMood();
-//     }
-//   });
+//   if (typeof running !== "undefined") running = false;
+//   nextTurnBtn.disabled = !autoMode ? false : true;
+//   if (onFinish) onFinish();
 // }
+
+/* ----------------------------------------------------------------------
+   PROD (typewriter; summary appears AFTER bullets, BEFORE mood)
+   - “Crime: ▮▮▯▯▯”
+   - Next bullet: “Deaths: N • Attacks: N • Thefts: N • Arrests: N”
+   - Next bullet: “Enemies: … Friends: …” (NPC names include emoji)
+   - No summary on Look/Inventory turns
+   - HTML tags & entities are typed atomically (no “&nb…” flicker)
+---------------------------------------------------------------------- */
+function renderTurn(turnNum, playerLine, bullets, moodText, promptText, onFinish) {
+  const chatHistory = document.getElementById('chat-history');
+  const nextTurnBtn = document.getElementById('next-turn');
+  nextTurnBtn.textContent = '\u2B06';
+  nextTurnBtn.disabled = true;
+  if (typeof running !== "undefined") running = true;
+
+  const SPEED = {
+    bulletChar: (window.TYPE_BULLET_MS       || 26),
+    bulletGap:  (window.TYPE_BULLET_GAP_MS   || 90),
+    moodDelay:  (window.TYPE_MOOD_DELAY_MS   || 300),
+    moodChar:   (window.TYPE_MOOD_MS         || 22),
+    promptChar: (window.TYPE_PROMPT_MS       || 20),
+  };
+
+  // ---------- helpers ----------
+  const isToPlayer = (line) => line.includes('<b>you</b>') || line.includes(PLAYER_EMOJI);
+  const safe = (a)=>Array.isArray(a)?a:[];
+  const verbs = (t)=> safe((typeof getActionVerbs==='function'?getActionVerbs(t):[])||[]);
+  const hasAny = (s, list)=> list.some(v => new RegExp(`\\b${v.replace(/[.*+?^${}()|[\\]\\\\]/g,'\\$&')}\\b`,'i').test(s));
+
+  function leadingActorName(html){
+    const m = html.match(/^\s*[^<]*<b>([^<]+)<\/b>/i);
+    return m ? m[1] : null;
+  }
+  function actorEmojiByName(name){
+    if (!name) return '';
+    const npc = (world?.npcs||[]).find(n => n.name === name);
+    return npc ? npc.emoji : '';
+  }
+  function blocks5(score01to10){
+    const clamped = Math.max(0, Math.min(10, score01to10|0));
+    const filled = Math.max(0, Math.min(5, Math.round(clamped/2)));
+    const empty  = 5 - filled;
+    return '▮'.repeat(filled) + '▯'.repeat(empty);
+  }
+
+  // Build the TL;DR summary from the turn’s bullets
+  function buildSummary(bullets){
+    const deathCount   = bullets.filter(b => /^\s*💀/.test(b)).length;
+
+    // arrests (successful binds; exclude evade/miss)
+    const bindVerbs    = verbs('bind');
+    const missBind     = verbs('missed (by bind)');
+    const arrestCount  = bullets.filter(b => hasAny(b, bindVerbs) && !hasAny(b, missBind)).length;
+
+    // attacks (assaults, hits, kills, throws, and misses)
+    const attackVerbs  = [
+      ...verbs('assault (no weapon)'),
+      ...verbs('hit (with attack)'),
+      ...verbs('killed (with attack)'),
+      ...verbs('beat (with weapon, medium)'),
+      ...verbs('throw'),
+      ...verbs('misses')
+    ];
+    const attackCount  = bullets.filter(b => hasAny(b, attackVerbs)).length;
+
+    // thefts (success + fail)
+    const stealVerbs   = verbs('steal');
+    const theftSuccess = bullets.filter(b => hasAny(b, stealVerbs) && !/tries to steal/i.test(b)).length;
+    const theftFails   = bullets.filter(b => /tries to steal/i.test(b)).length;
+    const theftCount   = theftSuccess + theftFails;
+
+    // friends/enemies (actors who targeted YOU)
+    const warmVerbs    = [...verbs('becoming friendly'), ...verbs('help (friendly, no target)')];
+    const hostileVerbs = [
+      ...verbs('assault (no weapon)'),
+      ...verbs('hit (with attack)'),
+      ...verbs('killed (with attack)'),
+      ...verbs('steal'),
+      ...verbs('throw')
+    ];
+    const toYou = bullets.filter(isToPlayer);
+    const friends = new Set();
+    const enemies = new Set();
+    for (const line of toYou){
+      const actor = leadingActorName(line);
+      if (!actor) continue;
+      if (hasAny(line, warmVerbs))     friends.add(actor);
+      if (hasAny(line, hostileVerbs))  enemies.add(actor);
+    }
+
+    // Crime meter: deaths*2 + attacks + thefts - arrests  (clamped 0..10)
+    let score = (deathCount*2) + attackCount + theftCount - arrestCount;
+    score = Math.max(0, Math.min(10, score));
+
+    // Use Unicode characters to avoid entities during typing
+    const crimeLine = `Crime: ${blocks5(score)}`;
+    const statsLine = `Deaths: <b>${deathCount}</b> • Attacks: <b>${attackCount}</b> • Thefts: <b>${theftCount}</b> • Arrests: <b>${arrestCount}</b>`;
+
+    const fmtList = (namesSet) => {
+      if (!namesSet || namesSet.size === 0) return '🚫 none';
+      return [...namesSet].map(n => `${actorEmojiByName(n)} <b>${n}</b>`).join(', ');
+    };
+    // em-space (U+2003) between the two lists; no &nbsp; entity needed
+    const relationsLine  = `Enemies: ${fmtList(enemies)}\u2003Friends: ${fmtList(friends)}`;
+
+    return { crimeLine, statsLine, relationsLine };
+  }
+
+  // Typewriter that treats *tags* and *entities* as atomic tokens (no flicker)
+  function typeHTML(el, html, perChar, done){
+    // Tokenize into: tags "<...>", entities "&...;", and individual codepoints
+    const tokens = [];
+    for (let i = 0; i < html.length; ) {
+      const ch = html[i];
+
+      // HTML tag
+      if (ch === '<') {
+        const j = html.indexOf('>', i);
+        const chunk = (j >= 0) ? html.slice(i, j + 1) : html.slice(i);
+        tokens.push(chunk);
+        i += chunk.length;
+        continue;
+      }
+
+      // HTML entity
+      if (ch === '&') {
+        const j = html.indexOf(';', i);
+        if (j > i) {
+          tokens.push(html.slice(i, j + 1)); // whole &…; at once
+          i = j + 1;
+          continue;
+        }
+      }
+
+      // Single Unicode code point (avoid splitting emoji surrogate pairs)
+      const cp = html.codePointAt(i);
+      const char = String.fromCodePoint(cp);
+      tokens.push(char);
+      i += char.length;
+    }
+
+    let buf = '';
+    let k = 0;
+    (function step(){
+      if (k >= tokens.length) {
+        el.innerHTML = buf;
+        done && done();
+        return;
+      }
+      const t = tokens[k++];
+      buf += t;
+      el.innerHTML = buf;
+      chatHistory.scrollTop = chatHistory.scrollHeight;
+
+      // Tags/entities -> no delay; plain chars -> perChar delay
+      const isInstant = (t[0] === '<') || (t[0] === '&');
+      setTimeout(step, isInstant ? 0 : perChar);
+    })();
+  }
+
+  // ---------- layout ----------
+  const wrapper = document.createElement('div');
+  wrapper.className = 'turn-block';
+  wrapper.style.marginBottom = '1.5em';
+
+  // Player line (instant; style like a subheader when not a table)
+  const playerDiv = document.createElement('div');
+  playerDiv.style.margin = '0 0 0.6em 0';
+  const isTable = !!(playerLine && playerLine.includes('<table'));
+  playerDiv.innerHTML = isTable ? (playerLine || '') : md(playerLine || '');
+  if (!isTable && playerLine) playerDiv.classList.add('subhdr');
+  wrapper.appendChild(playerDiv);
+
+  // Split bullets into “to you” vs “among NPCs”
+  const toYou   = (bullets || []).filter(isToPlayer);
+  const amongNP = (bullets || []).filter(b => !isToPlayer(b));
+
+  // Headers + ULs (created now; we type content later)
+  let ulYou = null, ulNP = null, hdrNP = null;
+  if (toYou.length) {
+    const hdr = document.createElement('div');
+    hdr.className = 'subhdr';
+    hdr.textContent = "";
+    wrapper.appendChild(hdr);
+
+    ulYou = document.createElement('ul');
+    ulYou.style.margin = '0 0 1.0em 1.2em';
+    ulYou.style.padding = '0';
+    wrapper.appendChild(ulYou);
+  }
+  if (amongNP.length) {
+    hdrNP = document.createElement('div');
+    hdrNP.className = 'subhdr';
+    hdrNP.textContent = ""; // typed right before that section
+    wrapper.appendChild(hdrNP);
+
+    ulNP = document.createElement('ul');
+    ulNP.style.margin = '0 0 1.0em 1.2em';
+    ulNP.style.padding = '0';
+    wrapper.appendChild(ulNP);
+  }
+
+  // Summary (after bullets, before mood), unless Look/Inventory
+  const lastAct = world?.player?.prevAction;
+  const skipSummary = (lastAct === ACTION.LOOK || lastAct === ACTION.INVENTORY);
+  const sumHdr  = document.createElement('div'); sumHdr.className = 'subhdr'; sumHdr.textContent = "";
+  const sumUL   = document.createElement('ul'); sumUL.style.margin  = '0 0 1.0em 1.2em'; sumUL.style.padding = '0';
+  wrapper.appendChild(sumHdr); wrapper.appendChild(sumUL);
+
+  // Mood & Prompt containers
+  const moodDiv = document.createElement('div');
+  moodDiv.style.margin = '1em 0';
+  moodDiv.style.color  = '#3b444b';
+  wrapper.appendChild(moodDiv);
+
+  const promptDiv = document.createElement('div');
+  promptDiv.style.margin   = '1em 0 0.5em 0';
+  promptDiv.style.fontSize = '1.05em';
+  wrapper.appendChild(promptDiv);
+
+  chatHistory.appendChild(wrapper);
+  chatHistory.scrollTop = chatHistory.scrollHeight;
+
+  // ---- type lists sequentially (create <li> only when needed) ----
+  function typeList(lines, ul, idx, next){
+    if (!lines.length || !ul) return next();
+    if (idx >= lines.length)  return next();
+    const li = document.createElement('li');
+    li.style.marginBottom = '0.3em';
+    ul.appendChild(li);
+    typeHTML(li, lines[idx], SPEED.bulletChar, () => {
+      setTimeout(() => typeList(lines, ul, idx + 1, next), SPEED.bulletGap);
+    });
+  }
+
+  function typeSummaryThenMood(){
+    if (skipSummary) { setTimeout(typeMood, SPEED.moodDelay); return; }
+    const { crimeLine, statsLine, relationsLine } = buildSummary(bullets || []);
+
+    typeHTML(sumHdr, "Summary:", SPEED.bulletChar, () => {
+      const li1 = document.createElement('li'); li1.style.marginBottom='0.3em'; sumUL.appendChild(li1);
+      typeHTML(li1, crimeLine, SPEED.bulletChar, () => {
+        const li2 = document.createElement('li'); li2.style.marginBottom='0.3em'; sumUL.appendChild(li2);
+        typeHTML(li2, statsLine, SPEED.bulletChar, () => {
+          const li3 = document.createElement('li'); li3.style.marginBottom='0.3em'; sumUL.appendChild(li3);
+          typeHTML(li3, relationsLine, SPEED.bulletChar, () => {
+            setTimeout(typeMood, SPEED.moodDelay);
+          });
+        });
+      });
+    });
+  }
+
+  function typeMood(){
+    const moodHTML = md(moodText || '');
+    typeHTML(moodDiv, moodHTML, SPEED.moodChar, typePrompt);
+  }
+
+  function typePrompt(){
+    const sentences = (promptText || '').match(/[^.!?]+[.!?]*/g) || [promptText || ''];
+    const nonBold = sentences.slice(0, -1).join('').trim();
+    const last    = (sentences[sentences.length - 1] || '').trim();
+    const html    = (nonBold ? md(nonBold) + ' ' : '') + (last ? `<b>${last}</b>` : '');
+    typeHTML(promptDiv, html, SPEED.promptChar, finish);
+  }
+
+  function finish(){
+    nextTurnBtn.disabled = !autoMode ? false : true;
+    if (typeof running !== "undefined") running = false;
+
+    chatHistory.scrollTop = chatHistory.scrollHeight;
+    while (chatHistory.children.length > 10) {
+      chatHistory.removeChild(chatHistory.firstChild);
+    }
+    onFinish && onFinish();
+  }
+
+  // sequence: to-you bullets → (type header) among-NPC bullets → SUMMARY → mood → prompt
+  typeList(toYou, ulYou, 0, () => {
+    if (amongNP.length && hdrNP) {
+      typeHTML(hdrNP, "Here's what's happening:", SPEED.bulletChar, () => {
+        typeList(amongNP, ulNP, 0, typeSummaryThenMood);
+      });
+    } else {
+      typeSummaryThenMood();
+    }
+  });
+}
 
 // --- 8. Run! ---
 // UI mode/runner for auto/manual
@@ -2705,8 +3000,8 @@ nextTurnBtn.addEventListener('click', () => {
   const cmdInput = document.getElementById('player-cmd');
   const chatHist = document.getElementById('chat-history');
 
-  const TYPE_DELAY  = 0;       // ms per char when typing
-  const TURN_DELAY  = 1000;     // ms to wait *after* a turn fully renders
+  const TYPE_DELAY  = 500;       // ms per char when typing
+  const TURN_DELAY  = 3000;     // ms to wait *after* a turn fully renders
   let   turnCount   = 0;
   let   typing      = false;    // typing animation flag
 
